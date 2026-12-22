@@ -198,6 +198,30 @@ pub fn kill(h: isize) {
     }
 }
 
+/// What shows of a window, without the invisible borders it is resized by.
+/// `None` while it is minimised.
+pub fn bounds(h: isize) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe {
+        if IsIconic(hwnd(h)).as_bool() {
+            return None;
+        }
+        let size = size_of::<RECT>() as u32;
+        DwmGetWindowAttribute(hwnd(h), DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size).ok()?;
+    }
+    Some(r)
+}
+
+/// Width and height a window has, or will have once it is brought back.
+pub fn shape(h: isize) -> (f32, f32) {
+    let r = bounds(h).unwrap_or_else(|| unsafe {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let _ = GetWindowPlacement(hwnd(h), &mut p);
+        p.rcNormalPosition
+    });
+    ((r.right - r.left) as f32, (r.bottom - r.top) as f32)
+}
+
 pub fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
 }

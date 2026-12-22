@@ -25,6 +25,7 @@ pub enum Action {
     Size(u32),
     ToggleLogin,
     Settings,
+    Icon,
     Taskbar,
     Exit,
 }

@@ -95,7 +95,14 @@ pub fn uninstall() -> io::Result<()> {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL);
     }
+    if let Ok(h) = unsafe { FindWindowW(w!("DockSettings"), None) } {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        thread::sleep(Duration::from_millis(1500));
+    }
     let _ = fs::remove_dir_all(config::dir());
+    let _ = fs::remove_dir_all(config::cache());
     // A program can't delete itself, so leave that to a shell that outlives it.
     let (exe, dir) = (program(), home());
     let script = format!("/c ping -n 3 127.0.0.1 >nul & del \"{}\" & rd \"{}\"", exe.display(), dir.display());

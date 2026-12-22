@@ -1,7 +1,11 @@
 //! Drawing. Every icon is painted once into a texture and from then on only moved
 //! and scaled by the compositor, so a frame costs a handful of property writes.
 
-use crate::pixels::{Image, Look};
+use crate::{
+    art::Painted,
+    pixels::Image,
+    tiles::MARGIN,
+};
 use std::mem::ManuallyDrop;
 use windows::{
     core::{w, Interface, Result, HSTRING},
@@ -21,21 +25,34 @@ use windows::{
     },
     UI::{
         Composition::{Desktop::DesktopWindowTarget, *},
-        ViewManagement::UISettings,
+        ViewManagement::{UIColorType, UISettings},
     },
 };
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
-/// Room around a tile inside its texture for the shadow, relative to the tile.
-const MARGIN: f32 = 0.1;
+/// A pane of glass in a window of its own, beside the dock.
+pub struct Panel {
+    root: ContainerVisual,
+    back: SpriteVisual,
+    outline: CompositionRoundedRectangleGeometry,
+    face: SpriteVisual,
+    _target: DesktopWindowTarget,
+}
 
-pub enum Art {
-    Icon { image: Image, look: Look },
-    /// No tile: the picture as it is.
-    Bare(Image),
-    Launchpad,
-    Controls,
-    Calendar { month: String, day: String },
+/// Room around a panel for its shadow, at 100% scaling.
+pub const PANEL_MARGIN: f32 = 14.0;
+
+/// One window in a preview: where its title, picture and close button go.
+pub struct Cell {
+    pub title: String,
+    pub all: D2D_RECT_F,
+    pub picture: D2D_RECT_F,
+    pub close: D2D_RECT_F,
+}
+
+/// Side of the texture for a tile of this size, shadow included.
+pub fn side(tile: f32) -> u32 {
+    (tile * (1.0 + MARGIN * 2.0)).ceil() as u32
 }
 
 pub struct Palette {
@@ -133,6 +150,19 @@ fn d3d_device() -> Result<ID3D11Device> {
         .map(|_| device.unwrap())
     };
     create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))
+}
+
+/// Windows' accent colour.
+pub fn accent() -> [u8; 3] {
+    UISettings::new()
+        .and_then(|s| s.GetColorValue(UIColorType::Accent))
+        .map_or([10, 132, 255], |c| [c.R, c.G, c.B])
+}
+
+/// What Windows calls the app mode, as opposed to that of its own taskbar.
+pub fn apps_are_light() -> bool {
+    let text = UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Foreground));
+    text.map_or(true, |c| c.R < 128)
 }
 
 /// Whether Windows will blur what is behind us: not on weak GPUs, on battery
@@ -341,18 +371,30 @@ impl Renderer {
         s.visual.SetBrush(&self.line)
     }
 
-    pub fn set_art(&self, s: &mut Sprite, art: &Art, rest: f32, zoomed: f32, tiles: bool) -> Result<()> {
-        let make = |tile: f32| {
-            let full = tile * (1.0 + MARGIN * 2.0);
-            self.paint(full, full, |c| self.draw_art(c, art, rect(tile * MARGIN, tile * MARGIN, tile, tile), tiles))
-        };
-        s.brushes = Some([make(rest)?, make(zoomed)?]);
+    pub fn set_art(&self, s: &mut Sprite, rest: &Painted, zoomed: &Painted) -> Result<()> {
+        s.brushes = Some([self.upload(rest)?, self.upload(zoomed)?]);
         s.zoomed = false;
         s.visual.SetBrush(&s.brushes.as_ref().unwrap()[0])?;
         match &self.dot_brush {
             Some(b) => s.dot.SetBrush(b),
             None => Ok(()),
         }
+    }
+
+    fn upload(&self, p: &Painted) -> Result<CompositionSurfaceBrush> {
+        let side = p.image.width as f32;
+        self.paint(side, side, |c| {
+            let whole = rect(0.0, 0.0, side, side);
+            let bmp = self.bitmap(c, &p.image)?;
+            unsafe { c.DrawBitmap(&bmp, Some(&whole), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) };
+            let t = side / (1.0 + MARGIN * 2.0);
+            for l in &p.text {
+                let row = rect(0.0, t * (MARGIN + l.y) - 1.0, side, 2.0);
+                let [r, g, b] = l.ink;
+                self.centred(c, &l.text, t * l.size, l.weight, row, rgba(r, g, b, 1.0))?;
+            }
+            Ok(())
+        })
     }
 
     /// `x`, `bottom`: middle of the tile's lower edge.
@@ -388,50 +430,6 @@ impl Renderer {
         s.visual.SetOffset(Vector3 { X: x.round(), Y: top.round(), Z: 0.0 })
     }
 
-    /// Apple-style squircle: a superellipse rather than arcs on a square.
-    fn squircle(&self, r: D2D_RECT_F) -> Result<ID2D1PathGeometry1> {
-        unsafe {
-            let g = self.factory.CreatePathGeometry()?;
-            let sink = g.Open()?;
-            let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-            let (rx, ry) = ((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
-            let pts: Vec<Vector2> = (0..180)
-                .map(|i| {
-                    let (s, c) = (i as f32 * std::f32::consts::TAU / 180.0).sin_cos();
-                    let bend = |v: f32| v.signum() * v.abs().powf(2.0 / 5.0);
-                    Vector2 { X: cx + rx * bend(c), Y: cy + ry * bend(s) }
-                })
-                .collect();
-            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLines(&pts[1..]);
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            Ok(g)
-        }
-    }
-
-    fn gradient(
-        &self,
-        c: &ID2D1DeviceContext,
-        r: D2D_RECT_F,
-        top: D2D1_COLOR_F,
-        bottom: D2D1_COLOR_F,
-    ) -> Result<ID2D1LinearGradientBrush> {
-        unsafe {
-            let rt: ID2D1RenderTarget = c.cast()?;
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: top },
-                D2D1_GRADIENT_STOP { position: 1.0, color: bottom },
-            ];
-            let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: r.left, Y: r.top },
-                endPoint: Vector2 { X: r.left, Y: r.bottom },
-            };
-            rt.CreateLinearGradientBrush(&line, None, &stops)
-        }
-    }
-
     fn bitmap(&self, c: &ID2D1DeviceContext, img: &Image) -> Result<ID2D1Bitmap1> {
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -445,106 +443,6 @@ impl Renderer {
         };
         let size = D2D_SIZE_U { width: img.width, height: img.height };
         unsafe { c.CreateBitmap(size, Some(img.data.as_ptr() as _), img.width * 4, &props) }
-    }
-
-    fn picture(&self, c: &ID2D1DeviceContext, img: &Image, space: D2D_RECT_F) -> Result<()> {
-        let (w, h) = (space.right - space.left, space.bottom - space.top);
-        let k = (w / img.width as f32).min(h / img.height as f32);
-        let (iw, ih) = (img.width as f32 * k, img.height as f32 * k);
-        let to = rect(space.left + (w - iw) / 2.0, space.top + (h - ih) / 2.0, iw, ih);
-        let bmp = self.bitmap(c, img)?;
-        unsafe { c.DrawBitmap(&bmp, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
-        Ok(())
-    }
-
-    fn plate(&self, c: &ID2D1DeviceContext, r: D2D_RECT_F, top: D2D1_COLOR_F, bottom: D2D1_COLOR_F) -> Result<()> {
-        let tile = r.right - r.left;
-        unsafe {
-            self.tile_shadow(c, r)?;
-            let shape = self.squircle(r)?;
-            c.FillGeometry(&shape, &self.gradient(c, r, top, bottom)?, None);
-            let rim = c.CreateSolidColorBrush(&rgba(0, 0, 0, 0.1), None)?;
-            c.DrawGeometry(&shape, &rim, (tile / 110.0).max(0.5), None);
-        }
-        Ok(())
-    }
-
-    fn tile_shadow(&self, c: &ID2D1DeviceContext, r: D2D_RECT_F) -> Result<()> {
-        let tile = r.right - r.left;
-        for i in 0..5 {
-            let mut s = grow(r, tile * 0.05 * (1.0 - i as f32 / 5.0) - tile * 0.01);
-            s.top += tile * 0.03;
-            s.bottom += tile * 0.03;
-            unsafe {
-                let b = c.CreateSolidColorBrush(&rgba(0, 0, 0, 0.05), None)?;
-                c.FillGeometry(&self.squircle(s)?, &b, None);
-            }
-        }
-        Ok(())
-    }
-
-    fn draw_art(&self, c: &ID2D1DeviceContext, art: &Art, r: D2D_RECT_F, tiles: bool) -> Result<()> {
-        let t = r.right - r.left;
-        let white = (rgba(255, 255, 255, 1.0), rgba(238, 239, 243, 1.0));
-        let part = |x: f32, y: f32, w: f32, h: f32| rect(r.left + x * t, r.top + y * t, w * t, h * t);
-        unsafe {
-            let fill = |r: D2D_RECT_F, radius: f32, col: D2D1_COLOR_F| -> Result<()> {
-                let b = c.CreateSolidColorBrush(&col, None)?;
-                c.FillRoundedRectangle(&rounded(r, radius * t), &b);
-                Ok(())
-            };
-            match art {
-                Art::Bare(img) => self.picture(c, img, r)?,
-                Art::Icon { image, .. } if !tiles => self.picture(c, image, r)?,
-                Art::Icon { image, look: Look::Full } => {
-                    self.tile_shadow(c, r)?;
-                    let bmp = self.bitmap(c, image)?;
-                    let k = (t / image.width as f32, t / image.height as f32);
-                    let brush = c.CreateBitmapBrush(
-                        &bmp,
-                        Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                        }),
-                        None,
-                    )?;
-                    brush.SetTransform(&Matrix3x2 { M11: k.0, M12: 0.0, M21: 0.0, M22: k.1, M31: r.left, M32: r.top });
-                    c.FillGeometry(&self.squircle(r)?, &brush, None);
-                }
-                Art::Icon { image, look: Look::Plate { dark } } => {
-                    let (top, bottom) = if *dark { (rgba(74, 75, 82, 1.0), rgba(40, 41, 46, 1.0)) } else { white };
-                    self.plate(c, r, top, bottom)?;
-                    self.picture(c, image, part(0.14, 0.14, 0.72, 0.72))?;
-                }
-                Art::Launchpad => {
-                    self.plate(c, r, white.0, rgba(214, 218, 228, 1.0))?;
-                    let colours = [
-                        (255, 95, 87), (255, 159, 10), (255, 214, 10),
-                        (52, 199, 89), (90, 200, 250), (10, 132, 255),
-                        (94, 92, 230), (191, 90, 242), (255, 55, 95),
-                    ];
-                    for (i, (cr, cg, cb)) in colours.into_iter().enumerate() {
-                        let (x, y) = ((i % 3) as f32, (i / 3) as f32);
-                        fill(part(0.2 + x * 0.22, 0.2 + y * 0.22, 0.16, 0.16), 0.045, rgba(cr, cg, cb, 1.0))?;
-                    }
-                }
-                Art::Controls => {
-                    self.plate(c, r, rgba(142, 146, 156, 1.0), rgba(88, 91, 101, 1.0))?;
-                    for (y, on) in [(0.24, true), (0.54, false)] {
-                        fill(part(0.2, y, 0.6, 0.22), 0.11, rgba(255, 255, 255, if on { 1.0 } else { 0.38 }))?;
-                        let knob = if on { rgba(96, 99, 109, 1.0) } else { rgba(255, 255, 255, 1.0) };
-                        fill(part(if on { 0.61 } else { 0.23 }, y + 0.03, 0.16, 0.16), 0.08, knob)?;
-                    }
-                }
-                Art::Calendar { month, day } => {
-                    self.plate(c, r, white.0, white.1)?;
-                    self.centred(c, month, t * 0.19, 700, part(0.0, 0.1, 1.0, 0.24), rgba(255, 59, 48, 1.0))?;
-                    self.centred(c, day, t * 0.54, 300, part(0.0, 0.27, 1.0, 0.66), rgba(28, 28, 30, 1.0))?;
-                }
-            }
-        }
-        Ok(())
     }
 
     // ---- Text ------------------------------------------------------------------
@@ -632,6 +530,170 @@ impl Renderer {
 
     pub fn place_label(&self, x: f32, y: f32) -> Result<()> {
         self.label.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0.0 })
+    }
+
+    // ---- Panels ------------------------------------------------------------------
+
+    pub fn panel(&self, hwnd: HWND) -> Result<Panel> {
+        let c = &self.compositor;
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)? };
+        let root = c.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        let (back, face) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        let outline = c.CreateRoundedRectangleGeometry()?;
+        back.SetClip(&c.CreateGeometricClipWithGeometry(&outline)?)?;
+        root.Children()?.InsertAtTop(&back)?;
+        root.Children()?.InsertAtTop(&face)?;
+        Ok(Panel { root, back, outline, face, _target: target })
+    }
+
+    /// `w` by `h` with the margin; `draw` gets the inks for text and for detail.
+    fn fill_panel(
+        &self,
+        p: &Panel,
+        (w, h): (f32, f32),
+        scale: f32,
+        look: &Palette,
+        draw: impl FnOnce(&ID2D1DeviceContext, D2D1_COLOR_F, D2D1_COLOR_F) -> Result<()>,
+    ) -> Result<()> {
+        let m = PANEL_MARGIN * scale;
+        let (radius, body) = (14.0 * scale, rect(m, m, w - m * 2.0, h - m * 2.0));
+        let face = self.paint(w, h, |c| unsafe {
+            for i in 0..8 {
+                let t = i as f32 / 8.0;
+                let mut r = grow(body, m * 0.8 * (1.0 - t));
+                r.top += 2.0 * scale;
+                r.bottom += 2.0 * scale;
+                let b = c.CreateSolidColorBrush(&rgba(0, 0, 0, 0.008 + 0.014 * t), None)?;
+                c.FillRoundedRectangle(&rounded(r, radius + m * 0.8 * (1.0 - t)), &b);
+            }
+            let (shade, alpha) = look.tint();
+            // Text has to be readable over anything, so less shows through.
+            let tint = rgba(shade[0], shade[1], shade[2], alpha.max(0.62));
+            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            c.FillRoundedRectangle(&rounded(body, radius), &c.CreateSolidColorBrush(&tint, None)?);
+            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            let px = scale.max(1.0).floor();
+            let rim = c.CreateSolidColorBrush(&rgba(255, 255, 255, if look.dark { 0.18 } else { 0.55 }), None)?;
+            c.DrawRoundedRectangle(&rounded(grow(body, -px * 0.5), radius - px * 0.5), &rim, px, None);
+            let level = if look.dark { 255 } else { 0 };
+            draw(c, rgba(level, level, level, 0.88), rgba(level, level, level, if look.dark { 0.14 } else { 0.08 }))
+        })?;
+        p.face.SetBrush(&face)?;
+        p.face.SetSize(Vector2 { X: w.ceil(), Y: h.ceil() })?;
+        if look.blur {
+            p.back.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
+        } else {
+            p.back.SetBrush(None::<&CompositionBrush>)?;
+        }
+        let size = Vector2 { X: body.right - body.left, Y: body.bottom - body.top };
+        p.back.SetOffset(Vector3 { X: m, Y: m, Z: 0.0 })?;
+        p.back.SetSize(size)?;
+        p.outline.SetSize(size)?;
+        p.outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        p.root.SetSize(Vector2 { X: w.ceil(), Y: h.ceil() })
+    }
+
+    /// The frame around an app's windows. Windows itself paints the pictures.
+    pub fn show_windows(
+        &self,
+        p: &Panel,
+        size: (f32, f32),
+        scale: f32,
+        look: &Palette,
+        cells: &[Cell],
+        over: Option<usize>,
+    ) -> Result<()> {
+        self.fill_panel(p, size, scale, look, |c, ink, detail| {
+            for (i, cell) in cells.iter().enumerate() {
+                let over = over == Some(i);
+                let (r, k) = (&cell.close, &cell.all);
+                unsafe {
+                    let brush = c.CreateSolidColorBrush(&detail, None)?;
+                    c.FillRoundedRectangle(&rounded(cell.picture, 4.0 * scale), &brush);
+                    if over {
+                        c.FillRoundedRectangle(&rounded(cell.all, 8.0 * scale), &brush);
+                        let red = c.CreateSolidColorBrush(&rgba(255, 95, 87, 1.0), None)?;
+                        let mid = Vector2 { X: (r.left + r.right) / 2.0, Y: (r.top + r.bottom) / 2.0 };
+                        let d = 6.5 * scale;
+                        c.FillEllipse(&D2D1_ELLIPSE { point: mid, radiusX: d, radiusY: d }, &red);
+                        let (x, dark) = (2.4 * scale, c.CreateSolidColorBrush(&rgba(76, 0, 2, 1.0), None)?);
+                        let at = |dx: f32, dy: f32| Vector2 { X: mid.X + dx * x, Y: mid.Y + dy * x };
+                        c.DrawLine(at(-1.0, -1.0), at(1.0, 1.0), &dark, 1.3 * scale, None);
+                        c.DrawLine(at(-1.0, 1.0), at(1.0, -1.0), &dark, 1.3 * scale, None);
+                    }
+                }
+                let end = if over { r.left - 4.0 * scale } else { cell.picture.right };
+                let row = rect(cell.picture.left, k.top, end - cell.picture.left, cell.picture.top - k.top);
+                self.line(c, &cell.title, 12.0 * scale, 400, row, ink, 0.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Today and the days after it. `rows`: day, sky, low, high.
+    pub fn show_forecast(
+        &self,
+        p: &Panel,
+        size: (f32, f32),
+        scale: f32,
+        look: &Palette,
+        head: [&str; 3],
+        rows: &[(String, Image, String, String)],
+    ) -> Result<()> {
+        self.fill_panel(p, size, scale, look, |c, ink, detail| {
+            let m = PANEL_MARGIN * scale;
+            let (left, right) = (m + 16.0 * scale, size.0 - m - 16.0 * scale);
+            let row = |y: f32, h: f32| rect(left, m + y * scale, right - left, h * scale);
+            let faint = D2D1_COLOR_F { a: 0.6, ..ink };
+            let [place, now, words] = head;
+            self.line(c, place, 13.0 * scale, 600, row(12.0, 20.0), ink, 0.0)?;
+            self.line(c, now, 38.0 * scale, 300, row(30.0, 50.0), ink, 0.0)?;
+            self.line(c, words, 12.0 * scale, 400, row(80.0, 18.0), faint, 0.0)?;
+            for (i, (day, sky, low, high)) in rows.iter().enumerate() {
+                let r = row(108.0 + 26.0 * i as f32, 26.0);
+                unsafe {
+                    let b = c.CreateSolidColorBrush(&detail, None)?;
+                    c.FillRectangle(&rect(left, r.top, right - left, scale.max(1.0).floor()), &b);
+                    let side = 26.0 * scale;
+                    let to = rect(left + 78.0 * scale, r.top, side, side);
+                    let bmp = self.bitmap(c, sky)?;
+                    c.DrawBitmap(&bmp, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                }
+                self.line(c, day, 12.0 * scale, 400, r, ink, 0.0)?;
+                let first = D2D_RECT_F { right: right - 40.0 * scale, ..r };
+                self.line(c, low, 12.0 * scale, 400, first, faint, 1.0)?;
+                self.line(c, high, 12.0 * scale, 600, r, ink, 1.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// One line of text, cut short with dots. `side`: 0 for left, 1 for right.
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &self,
+        c: &ID2D1DeviceContext,
+        s: &str,
+        size: f32,
+        weight: i32,
+        r: D2D_RECT_F,
+        ink: D2D1_COLOR_F,
+        side: f32,
+    ) -> Result<()> {
+        unsafe {
+            let layout = self.text(s, size, weight, (r.right - r.left).max(1.0))?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            let at = Vector2 {
+                X: r.left + (r.right - r.left - m.width) * side,
+                Y: (r.top + r.bottom - m.height) / 2.0,
+            };
+            let rt: ID2D1RenderTarget = c.cast()?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.DrawTextLayout(at, &layout, &c.CreateSolidColorBrush(&ink, None)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
     }
 
     pub fn hide_label(&self) -> Result<()> {

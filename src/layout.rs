@@ -115,8 +115,37 @@ pub fn arrange(m: &Metrics, slots: &[Slot], cursor: f32, amount: f32) -> Layout 
     Layout { items, left: bar_left, right: x + m.pad }
 }
 
+/// Sizes for the pictures of an app's windows, side by side: all equally high,
+/// each as wide as its window's shape asks, and small enough together to fit.
+pub fn previews(windows: &[(f32, f32)], height: f32, gap: f32, available: f32) -> Vec<(f32, f32)> {
+    let width = |(w, h): (f32, f32)| (w.max(1.0) / h.max(1.0)).clamp(0.7, 1.9);
+    let shapes: Vec<f32> = windows.iter().map(|&w| width(w)).collect();
+    let gaps = gap * windows.len() as f32;
+    let k = ((available - gaps) / (shapes.iter().sum::<f32>() * height).max(1.0)).min(1.0);
+    shapes.iter().map(|s| ((s * height * k).round(), (height * k).round())).collect()
+}
+
+pub fn overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previews_fit() {
+        assert_eq!(previews(&[(1600.0, 1000.0)], 100.0, 10.0, 900.0), [(160.0, 100.0)]);
+        assert_eq!(previews(&[(100.0, 1000.0), (5000.0, 100.0)], 100.0, 10.0, 900.0), [(70.0, 100.0), (190.0, 100.0)]);
+        let many = previews(&[(1600.0, 1000.0); 12], 100.0, 10.0, 900.0);
+        assert!(many.iter().map(|m| m.0 + 10.0).sum::<f32>() <= 906.0);
+        assert!(previews(&[], 100.0, 10.0, 900.0).is_empty());
+    }
+
+    #[test]
+    fn overlapping() {
+        assert!(overlap([0, 0, 10, 10], [9, 9, 20, 20]));
+        assert!(!overlap([0, 0, 10, 10], [10, 0, 20, 10]));
+    }
+
     use super::*;
 
     const M: Metrics = Metrics { size: 50.0, zoomed: 90.0, gap: 8.0, separator: 14.0, pad: 8.0 };

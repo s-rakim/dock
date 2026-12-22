@@ -1,14 +1,12 @@
-Hides the Windows taskbar and puts a Mac-style dock in its place. Quit it and the taskbar is back as it was.
+A settings window, your own icons, window previews and weather.
 
-**Download `Dock.exe`** and open it. On an ARM machine, take `Dock-arm64.exe` instead.
+**Download `Dock.exe`** and open it, or `Dock-arm64.exe` on an ARM machine. If Dock is already running, quit it first. Your pinned apps and settings carry over.
 
-The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**. To keep the dock, right-click the line near its right end and tick **Open at Login**.
+- **Settings window**: right-click the line near the right end of the dock
+- **Icons your way**: five styles, tile size, and for any icon your own picture, tile color and name
+- **Window previews** when the pointer rests on an app
+- **Weather** on the dock, with a forecast when you click it
+- **Makes way for windows**: a hiding mode that only hides the dock while a window is in its place
+- Start as a Windows logo, and a Finder face for File Explorer if you like
 
-- Brings over the apps pinned to your taskbar, in the same order
-- Frosted glass, magnification, labels, running dots and hops
-- Drag to rearrange, drag off to remove, drop a program to pin it
-- Auto-hide, light and dark, three sizes
-- Steps aside for fullscreen apps
-- Restores the taskbar even if it crashes
-
-Tested on Windows 11 and Windows Server 2025. Windows 10 should work but is untested. The dock shows on the main display only, and tray icons stay on the real taskbar, one right-click away under **Show Tray Icons**.
+The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**. The settings window needs WebView2, which Windows 11 includes. Tested on Windows 11 and Windows Server 2025; Windows 10 should work but is untested.

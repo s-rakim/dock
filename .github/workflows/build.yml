@@ -45,9 +45,14 @@ jobs:
           Stop-Process -Name dwm -Force
           Start-Sleep 5
       - name: Try it on this desktop
-        timeout-minutes: 5
+        timeout-minutes: 6
         shell: powershell
         run: tests\desktop.ps1 -Exe target\release\Dock.exe -Out shots
+      - name: Try the settings
+        if: always()
+        timeout-minutes: 4
+        shell: powershell
+        run: tests\settings.ps1 -Exe target\release\Dock.exe -Out shots\settings
       - uses: actions/upload-artifact@v4
         if: always()
         with:

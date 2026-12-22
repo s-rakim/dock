@@ -1,13 +1,17 @@
 //! The dock: what is on it, how it moves and what happens when you touch it.
 
 use crate::{
-    config::{self, Config, Pin, Theme},
+    art::{self, Art},
+    config::{self, Config, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
     ident::{self, Ident},
     layout::{self, Layout, Metrics, Slot},
+    net,
     menu::{self, item, tick, Action, Entry},
-    pixels::{self, Image, Look},
-    render::{self, Art, Bar, Palette, Renderer, Sprite},
-    setup, shell, taskbar,
+    pixels::Image,
+    render::{self, Bar, Cell, Palette, Panel, Renderer, Sprite, PANEL_MARGIN},
+    settings, setup, shell, taskbar,
+    tiles::{self, Own, Sky},
+    weather::{self, Weather},
     wins::{self, Win},
 };
 use std::{
@@ -23,7 +27,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Globalization::*,
-        Graphics::{Dwm::DwmFlush, Gdi::*},
+        Graphics::{Direct2D::Common::D2D_RECT_F, Dwm::*, Gdi::*},
         System::{LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime},
         UI::{
             Accessibility::*,
@@ -38,6 +42,7 @@ use windows::{
 
 pub const MSG_APPBAR: u32 = WM_APP + 1;
 pub const MSG_QUIT: u32 = WM_APP + 2;
+pub const MSG_RELOAD: u32 = WM_APP + 7;
 const MSG_REPLY: u32 = WM_APP + 3;
 const MSG_REFRESH: u32 = WM_APP + 4;
 const MSG_CONCEAL: u32 = WM_APP + 5;
@@ -46,20 +51,19 @@ const MSG_BIN: u32 = WM_APP + 6;
 pub const HOST_CLASS: PCWSTR = w!("DockHost");
 const INPUT_CLASS: PCWSTR = w!("DockInput");
 const CANVAS_CLASS: PCWSTR = w!("DockCanvas");
+const PANEL_CLASS: PCWSTR = w!("DockPanel");
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_SECOND: usize = 2;
 const TIMER_MENU: usize = 3;
 const TIMER_BIN: usize = 4;
+const TIMER_RESERVE: usize = 5;
 
 // At 100% scaling.
 const PAD_TOP: f32 = 8.0;
 const PAD_BOTTOM: f32 = 11.0;
 const PAD_SIDE: f32 = 7.0;
-const FLOAT: f32 = 6.0;
 const SEPARATOR: f32 = 15.0;
-/// Space between icons relative to their size.
-const GAP: f32 = 0.14;
 
 const HOP: f32 = 0.62;
 const LINGER: f32 = 0.35;
@@ -70,6 +74,7 @@ const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 static INPUT: AtomicIsize = AtomicIsize::new(0);
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 static MENU_FOCUSED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -94,6 +99,7 @@ enum Kind {
     App,
     Line,
     Controls,
+    Weather,
     Calendar,
     Bin,
 }
@@ -115,6 +121,9 @@ struct Item {
     wins: Vec<Win>,
     sprite: Sprite,
     art: Option<Art>,
+    /// The picture the user chose instead: its path, and the picture once read.
+    picture: (String, Option<Image>),
+    reading: bool,
     presence: f32,
     leaving: bool,
     hop: Option<Hop>,
@@ -123,8 +132,60 @@ struct Item {
 }
 
 enum Reply {
+    Weather { place: Place, found: Option<Weather> },
+    Picture { id: u32, path: String, image: Option<Image> },
     App { id: u32, name: Option<String>, launch: Option<Pin>, image: Option<Image> },
     Bin { empty: bool, image: Option<Image> },
+}
+
+impl Item {
+    /// What settings for this icon are filed under.
+    fn key(&self) -> String {
+        match self.kind {
+            Kind::Launchpad => config::LAUNCHPAD.into(),
+            Kind::Controls => config::CONTROLS.into(),
+            Kind::Weather => config::WEATHER.into(),
+            Kind::Calendar => config::CALENDAR.into(),
+            Kind::Bin => config::BIN.into(),
+            Kind::App | Kind::Line => {
+                let target = || self.launch.as_ref().map(|l| l.target.to_lowercase());
+                self.ident.key().map(str::to_owned).or_else(target).unwrap_or_default()
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.kind == Kind::Line || (self.art.is_some() && !self.reading)
+    }
+}
+
+/// What hangs over the dock at the moment.
+struct Open {
+    /// The icon it belongs to.
+    id: u32,
+    windows: Vec<Preview>,
+    cells: Vec<Cell>,
+    size: (f32, f32),
+    /// On screen, shadow and all.
+    area: RECT,
+    over: Option<usize>,
+}
+
+/// A live picture of a window, kept up to date by Windows until dropped.
+struct Preview {
+    hwnd: isize,
+    title: String,
+    live: Option<isize>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if let Some(t) = self.live {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(t);
+            }
+        }
+    }
 }
 
 struct Press {
@@ -147,6 +208,9 @@ pub struct Dock {
     scale: f32,
     size: f32,
     palette: Palette,
+    accent: [u8; 3],
+    /// Settings are being changed; maximised windows are left alone until it stops.
+    reserve_later: bool,
     /// Whether the blur really shows. Unknown until the dock is on screen.
     glass: Option<bool>,
     canvas_height: f32,
@@ -163,6 +227,22 @@ pub struct Dock {
     fullscreen: bool,
     gone: bool,
     peek: Option<Instant>,
+    /// A window reaches into the dock's place.
+    covered: bool,
+
+    pane: HWND,
+    panel: Panel,
+    open: Option<Open>,
+    /// The icon the cursor rests on, and since when.
+    resting: Option<(u32, Instant)>,
+    /// An icon that was clicked: no previews for it until the cursor has left.
+    clicked: Option<u32>,
+    away_since: Option<Instant>,
+    /// Where the icons swell. Stays put while the cursor is in a panel.
+    aim: f32,
+
+    weather: Option<(Place, Weather, Instant)>,
+    weather_asked: Option<(Place, Instant)>,
 
     input_rect: RECT,
     last: Instant,
@@ -199,11 +279,37 @@ fn system_is_dark() -> bool {
     light == 0
 }
 
+/// As the calendar shows it: "DEC", "22".
+pub fn today() -> (String, String) {
+    (local_date(w!("MMM")).to_uppercase(), unsafe { GetLocalTime() }.wDay.to_string())
+}
+
 fn local_date(format: PCWSTR) -> String {
     let mut buf = [0u16; 128];
     unsafe {
         let t = GetLocalTime();
         GetDateFormatEx(PCWSTR::null(), Default::default(), Some(&t), format, Some(&mut buf), None);
+    }
+    shell::from_wide(&buf)
+}
+
+/// "Lima" of "Lima, Peru".
+fn short(place: &str) -> &str {
+    place.split(',').next().unwrap_or(place)
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// 0 is Sunday.
+fn local_weekday(day: usize) -> String {
+    // 4 January 2026 was one.
+    let t = SYSTEMTIME { wYear: 2026, wMonth: 1, wDay: 4 + day as u16, ..Default::default() };
+    let mut buf = [0u16; 64];
+    unsafe {
+        GetDateFormatEx(PCWSTR::null(), Default::default(), Some(&t), w!("dddd"), Some(&mut buf), None);
     }
     shell::from_wide(&buf)
 }
@@ -242,23 +348,16 @@ fn shift_held() -> bool {
     unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
-/// `"C:\a b\app.exe" --flag` → program and arguments.
-fn split_command(cmd: &str) -> (String, String) {
-    let cmd = cmd.trim();
-    let (exe, args) = match cmd.strip_prefix('"') {
-        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
-        None => cmd.split_once(' ').unwrap_or((cmd, "")),
-    };
-    (exe.into(), args.trim().into())
-}
-
 impl Dock {
-    fn new(host: HWND, input: HWND, canvas: HWND, cfg: Config) -> Result<Self> {
+    fn new(host: HWND, input: HWND, canvas: HWND, pane: HWND, cfg: Config) -> Result<Self> {
         let (tx, rx) = channel();
+        let gfx = Renderer::new(canvas)?;
         Ok(Dock {
+            panel: gfx.panel(pane)?,
+            pane,
             input,
             canvas,
-            gfx: Renderer::new(canvas)?,
+            gfx,
             cfg,
             cfg_seen: config_time(),
             items: vec![],
@@ -268,6 +367,8 @@ impl Dock {
             scale: 1.0,
             size: 0.0,
             palette: Palette { dark: false, blur: false },
+            accent: [0; 3],
+            reserve_later: false,
             glass: None,
             canvas_height: 0.0,
             layout: Layout::default(),
@@ -282,6 +383,14 @@ impl Dock {
             fullscreen: false,
             gone: false,
             peek: None,
+            covered: false,
+            open: None,
+            resting: None,
+            clicked: None,
+            away_since: None,
+            aim: 0.0,
+            weather: None,
+            weather_asked: None,
             input_rect: RECT::default(),
             last: Instant::now(),
             dirty: true,
@@ -311,6 +420,8 @@ impl Dock {
             wins: vec![],
             sprite,
             art: None,
+            picture: Default::default(),
+            reading: false,
             presence: 0.0,
             leaving: false,
             hop: None,
@@ -325,33 +436,124 @@ impl Dock {
         }
         self.label = None;
         self.gfx.hide_label()?;
-        if self.cfg.launchpad {
-            let mut it = self.make(Kind::Launchpad, "Launchpad")?;
-            it.art = Some(Art::Launchpad);
-            self.items.push(it);
-        }
         for pin in self.cfg.pins.clone() {
             let it = self.pin_item(pin)?;
             self.items.push(it);
         }
         let line = self.make(Kind::Line, "")?;
         self.items.push(line);
-        if self.cfg.control_center {
-            let mut it = self.make(Kind::Controls, "Control Center")?;
-            it.art = Some(Art::Controls);
-            self.items.push(it);
-        }
-        if self.cfg.calendar {
-            let mut it = self.make(Kind::Calendar, "Calendar")?;
-            it.art = Some(self.calendar());
-            self.items.push(it);
-        }
-        let bin = self.make(Kind::Bin, "Recycle Bin")?;
-        self.items.push(bin);
-        self.bin_empty = None;
-        self.check_bin();
+        self.sync_own()?;
         self.size = 0.0;
         self.refresh()
+    }
+
+    /// Adds and retires the dock's own icons to match the settings.
+    fn sync_own(&mut self) -> Result<()> {
+        let c = &self.cfg;
+        let wanted = [
+            (Kind::Launchpad, if c.start_icon == StartIcon::Grid { "Launchpad" } else { "Start" }, c.launchpad),
+            (Kind::Controls, "Control Center", c.control_center),
+            (Kind::Weather, "Weather", c.weather),
+            (Kind::Calendar, "Calendar", c.calendar),
+            (Kind::Bin, "Recycle Bin", c.recycle_bin),
+        ];
+        for (kind, name, on) in wanted {
+            let art = match kind {
+                Kind::Launchpad => Some(Art::Own(match self.cfg.start_icon {
+                    StartIcon::Tile => Own::Start,
+                    StartIcon::Logo => Own::Logo,
+                    StartIcon::Grid => Own::Grid,
+                })),
+                Kind::Controls => Some(Art::Own(Own::Controls)),
+                Kind::Weather => Some(self.weather_art()),
+                Kind::Calendar => Some(self.calendar()),
+                _ => None,
+            };
+            if let Some(it) = self.items.iter_mut().find(|i| i.kind == kind) {
+                it.leaving = !on;
+                it.name = name.into();
+                if art.is_some() {
+                    it.art = art;
+                }
+            } else if on {
+                let mut it = self.make(kind, name)?;
+                it.art = art;
+                let id = it.id;
+                self.items.push(it);
+                self.paint(&[id])?;
+                if kind == Kind::Bin {
+                    self.bin_empty = None;
+                    self.check_bin();
+                }
+            }
+        }
+        self.group_pins();
+        Ok(())
+    }
+
+    /// Fetches the pictures the user chose, where that has changed.
+    fn sync_pictures(&mut self) -> Result<()> {
+        let mut plain = vec![];
+        for it in self.items.iter_mut().filter(|i| i.kind != Kind::Line) {
+            let path = self.cfg.picture(&it.key()).to_owned();
+            if it.picture.0 == path {
+                continue;
+            }
+            if path.is_empty() {
+                it.picture = Default::default();
+                it.reading = false;
+                plain.push(it.id);
+                continue;
+            }
+            it.picture.0 = path.clone();
+            it.reading = it.picture.1.is_none() && it.presence < 0.5;
+            let (id, tx) = (it.id, self.tx.clone());
+            shell::background(move || {
+                let image = shell::picture(&path);
+                let _ = tx.send(Reply::Picture { id, path, image });
+                post(MSG_REPLY);
+            });
+        }
+        self.paint(&plain)
+    }
+
+    /// Takes on changed settings, touching only what they affect.
+    fn apply(&mut self, new: Config) -> Result<()> {
+        self.close_panel();
+        let old = std::mem::replace(&mut self.cfg, new);
+        let c = &self.cfg;
+        if old == *c {
+            return Ok(());
+        }
+        let own = |c: &Config| {
+            (c.launchpad, c.control_center, c.calendar, c.recycle_bin, c.weather, c.start_icon, c.degrees, c.place.clone())
+        };
+        if old.pins != c.pins {
+            self.populate()?;
+        } else if own(&old) != own(c) {
+            self.sync_own()?;
+        }
+        self.sync_pictures()?;
+        self.ask_weather();
+        watch_moves(self.cfg.hiding == Hiding::Smart);
+        self.reserve_later = true;
+        unsafe { SetTimer(Some(wins::hwnd(HOST.load(Relaxed))), TIMER_RESERVE, 400, None) };
+        self.relayout()?;
+        self.refresh()
+    }
+
+    /// Changes a setting from the dock. The settings window writes the same file,
+    /// so this starts from what is there rather than from memory.
+    fn change(&mut self, f: impl FnOnce(&mut Config)) {
+        let mut c = match Config::load() {
+            Some(Ok(c)) => c,
+            _ => self.cfg.clone(),
+        };
+        f(&mut c);
+        let c = c.tidied();
+        let _ = c.save();
+        self.cfg_seen = config_time();
+        let _ = self.apply(c);
     }
 
     fn pin_item(&mut self, pin: Pin) -> Result<Item> {
@@ -373,23 +575,7 @@ impl Dock {
         it.ident = win.ident.clone();
         let (id, tx, win) = (it.id, self.tx.clone(), win.clone());
         shell::background(move || {
-            let app = win.aumid.as_ref().map(|a| format!("{}{a}", shell::APPS)).filter(|p| shell::exists(p));
-            let launch = match wins::relaunch(win.hwnd) {
-                Some((cmd, name)) if app.is_none() => {
-                    let (target, args) = split_command(&cmd);
-                    Some(Pin { name: name.unwrap_or_else(|| win.title.clone()), target, args })
-                }
-                _ => app.or(win.exe.clone()).map(|target| Pin {
-                    name: shell::display_name(&target).unwrap_or_else(|| win.title.clone()),
-                    target,
-                    args: String::new(),
-                }),
-            };
-            let own = win.ident.is_runtime() || launch.as_ref().is_some_and(|l| !l.args.is_empty());
-            let from_target = || launch.as_ref().and_then(|l| shell::icon(&l.target));
-            let from_window = || shell::window_icon(win.hwnd);
-            let image = if own { from_window().or_else(from_target) } else { from_target().or_else(from_window) }
-                .or_else(shell::generic_icon);
+            let (launch, image) = shell::describe(&win);
             let name = launch.as_ref().map(|l| l.name.clone());
             let _ = tx.send(Reply::App { id, name, launch, image });
             post(MSG_REPLY);
@@ -400,7 +586,59 @@ impl Dock {
     fn calendar(&mut self) -> Art {
         let t = unsafe { GetLocalTime() };
         self.today = (t.wMonth, t.wDay);
-        Art::Calendar { month: local_date(w!("MMM")).to_uppercase(), day: t.wDay.to_string() }
+        let (month, day) = today();
+        Art::Calendar { month, day }
+    }
+
+    // ---- Weather -----------------------------------------------------------------
+
+    /// What we know, unless it is from too long ago or for another place.
+    fn current_weather(&self) -> Option<&Weather> {
+        let (place, w, at) = self.weather.as_ref()?;
+        (self.cfg.place.as_ref() == Some(place) && at.elapsed().as_secs() < 3 * 3600).then_some(w)
+    }
+
+    fn weather_art(&self) -> Art {
+        match self.current_weather() {
+            Some(w) => Art::Weather { sky: w.sky, degrees: weather::degrees(w.celsius, self.fahrenheit()) },
+            None => Art::Weather { sky: Sky::Unknown, degrees: "–".into() },
+        }
+    }
+
+    fn fahrenheit(&self) -> bool {
+        match self.cfg.degrees {
+            Degrees::Celsius => false,
+            Degrees::Fahrenheit => true,
+            Degrees::Auto => shell::uses_fahrenheit(),
+        }
+    }
+
+    /// Looks the weather up when it is time to: every half hour, or five minutes
+    /// after a failure.
+    fn ask_weather(&mut self) {
+        let Some(place) = self.cfg.place.clone().filter(|_| self.cfg.weather) else { return };
+        let fresh = |at: &Instant, minutes: u64| at.elapsed().as_secs() < minutes * 60;
+        let known = self.weather.as_ref().is_some_and(|(p, _, at)| *p == place && fresh(at, 30));
+        let asked = self.weather_asked.as_ref().is_some_and(|(p, at)| *p == place && fresh(at, 5));
+        if known || asked {
+            return;
+        }
+        self.weather_asked = Some((place.clone(), Instant::now()));
+        let tx = self.tx.clone();
+        shell::background(move || {
+            let found = net::get(weather::FORECAST_HOST, &weather::forecast_path(&place));
+            let found = found.as_deref().and_then(weather::parse);
+            let _ = tx.send(Reply::Weather { place, found });
+            post(MSG_REPLY);
+        });
+    }
+
+    fn show_weather(&mut self) -> Result<()> {
+        let art = self.weather_art();
+        let Some(it) = self.items.iter_mut().find(|i| i.kind == Kind::Weather) else { return Ok(()) };
+        it.art = Some(art);
+        let id = it.id;
+        self.paint(&[id])
     }
 
     fn check_bin(&self) {
@@ -425,21 +663,28 @@ impl Dock {
                     if launch.is_some() {
                         it.launch = launch;
                     }
-                    let trimmed = image.as_ref().and_then(pixels::trim);
-                    it.art = Some(match (trimmed, image) {
-                        (Some(t), _) => Art::Icon { image: t.image, look: t.look },
-                        (None, Some(image)) => Art::Icon { image, look: Look::Full },
-                        (None, None) => Art::Launchpad,
-                    });
-                    self.paint(id)?;
+                    it.art = Some(image.map_or(Art::Own(Own::Grid), Art::App));
+                    self.paint(&[id])?;
+                }
+                Reply::Weather { place, found } => {
+                    if let Some(w) = found {
+                        self.weather = Some((place, w, Instant::now()));
+                        self.show_weather()?;
+                    }
+                }
+                Reply::Picture { id, path, image } => {
+                    let Some(it) = self.items.iter_mut().find(|i| i.id == id && i.picture.0 == path) else { continue };
+                    it.picture.1 = image;
+                    it.reading = false;
+                    self.paint(&[id])?;
                 }
                 Reply::Bin { empty, image } => {
                     self.bin_empty = Some(empty);
                     let Some(it) = self.items.iter_mut().find(|i| i.kind == Kind::Bin) else { continue };
                     if let Some(i) = image {
-                        it.art = Some(Art::Bare(pixels::trim(&i).map_or(i, |t| t.image)));
+                        it.art = Some(Art::Bin(i));
                         let id = it.id;
-                        self.paint(id)?;
+                        self.paint(&[id])?;
                     }
                 }
             }
@@ -448,16 +693,28 @@ impl Dock {
         Ok(())
     }
 
-    fn paint(&mut self, id: u32) -> Result<()> {
-        let (rest, zoomed, tiles) = (self.size, self.zoomed(), self.cfg.tiles);
-        if rest == 0.0 {
+    /// Draws these icons as the settings ask, at rest and enlarged.
+    fn paint(&mut self, ids: &[u32]) -> Result<()> {
+        if self.size == 0.0 {
             return Ok(());
         }
-        if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-            if let Some(art) = &it.art {
-                self.gfx.set_art(&mut it.sprite, art, rest, zoomed, tiles)?;
+        let look = self.cfg.look(self.accent);
+        let sizes = [render::side(self.size), render::side(self.zoomed())];
+        let jobs: Vec<_> = self
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .filter_map(|i| Some((i.id, i.art.as_ref()?, i.picture.1.as_ref(), self.cfg.choice(&i.key()))))
+            .collect();
+        let done = art::in_parallel(&jobs, |(id, art, picture, choice)| {
+            (*id, sizes.map(|side| art::paint(art, *picture, side, look, *choice)))
+        });
+        for (id, [rest, zoomed]) in done {
+            if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                self.gfx.set_art(&mut it.sprite, &rest, &zoomed)?;
             }
         }
+        self.dirty = true;
         Ok(())
     }
 
@@ -477,6 +734,13 @@ impl Dock {
                 }
             }
         }
+        let was = self.covered;
+        self.covered = self.cfg.hiding == Hiding::Smart && {
+            let place = self.resting_place();
+            let hits = |r: RECT| layout::overlap(place, [r.left, r.top, r.right, r.bottom]);
+            found.iter().flatten().any(|w| wins::bounds(w.hwnd).is_some_and(hits))
+        };
+        self.dirty |= was != self.covered;
         for (it, wins) in self.items.iter_mut().zip(found) {
             if it.kind == Kind::App {
                 it.wins = wins;
@@ -484,13 +748,17 @@ impl Dock {
             }
         }
         self.fullscreen = wins::foreground_is_fullscreen(self.monitor);
+        self.follow_windows()?;
+        self.sync_pictures()?;
         self.fit()
     }
 
-    fn save(&mut self) {
-        self.cfg.pins = self.items.iter().filter(|i| i.pinned && !i.leaving).filter_map(|i| i.launch.clone()).collect();
-        let _ = self.cfg.save();
-        self.cfg_seen = config_time();
+    fn save_pins(&mut self) {
+        let pins: Vec<Pin> =
+            self.items.iter().filter(|i| i.pinned && !i.leaving).filter_map(|i| i.launch.clone()).collect();
+        // Already on the dock, so nothing for `change` to rebuild.
+        self.cfg.pins = pins.clone();
+        self.change(|c| c.pins = pins);
     }
 
     // ---- Geometry ----------------------------------------------------------------
@@ -503,7 +771,7 @@ impl Dock {
         Metrics {
             size: self.size,
             zoomed: self.zoomed(),
-            gap: (self.size * GAP).round(),
+            gap: (self.size * self.cfg.spacing.gap()).round(),
             separator: SEPARATOR * self.scale,
             pad: PAD_SIDE * self.scale,
         }
@@ -537,6 +805,7 @@ impl Dock {
             t => t == Theme::Dark,
         };
         self.palette = Palette { dark, blur: self.glass != Some(false) && render::can_blur() };
+        self.accent = render::accent();
         menu::follow_theme(dark);
         self.size = 0.0;
         self.label = None;
@@ -551,16 +820,15 @@ impl Dock {
         let swell = if self.cfg.magnify { (self.cfg.zoomed - self.cfg.size) * 3.0 * self.scale } else { 0.0 };
         let fixed = (SEPARATOR + PAD_SIDE * 2.0 + 24.0) * self.scale + swell;
         let width = (self.monitor.right - self.monitor.left) as f32;
-        let size = layout::fit(wanted, GAP, staying, fixed, width).round();
+        let size = layout::fit(wanted, self.cfg.spacing.gap(), staying, fixed, width).round();
         self.dirty = true;
         if size == self.size {
             return Ok(());
         }
         self.size = size;
         self.gfx.set_frame(self.bar_height(), self.scale, &self.palette)?;
-        for id in self.items.iter().map(|i| i.id).collect::<Vec<_>>() {
-            self.paint(id)?;
-        }
+        let all: Vec<u32> = self.items.iter().map(|i| i.id).collect();
+        self.paint(&all)?;
         self.set_canvas();
         self.update_reserve();
         Ok(())
@@ -577,11 +845,22 @@ impl Dock {
         }
     }
 
+    /// The dock at rest, on screen.
+    fn resting_place(&self) -> [i32; 4] {
+        let (mid, m) = (self.middle(), self.monitor);
+        let half = (self.layout.right - self.layout.left) / 2.0;
+        let up = self.bar_height() + self.cfg.edge_gap * self.scale;
+        [m.left + (mid - half) as i32, m.bottom - up as i32, m.left + (mid + half) as i32, m.bottom]
+    }
+
     fn update_reserve(&mut self) {
-        if self.cfg.autohide {
+        if self.reserve_later {
+            return;
+        }
+        if self.cfg.hiding != Hiding::Never {
             self.reserve.clear();
         } else {
-            let h = self.bar_height() + FLOAT * 2.0 * self.scale;
+            let h = self.bar_height() + self.cfg.edge_gap * 2.0 * self.scale;
             self.reserve.set(self.monitor, h.round() as i32);
         }
     }
@@ -606,13 +885,13 @@ impl Dock {
             return false;
         }
         if self.slide > 0.5 && !self.hover {
-            return self.cfg.autohide && up <= 2.0;
+            return self.cfg.hiding != Hiding::Never && up <= 2.0;
         }
-        let bar = self.bar_height() + FLOAT * self.scale;
+        let bar = self.bar_height() + self.cfg.edge_gap * self.scale;
         let icon = self
             .under_cursor()
             .and_then(|i| self.layout.items.get(i))
-            .map_or(0.0, |p| p.size + (PAD_BOTTOM + FLOAT) * self.scale);
+            .map_or(0.0, |p| p.size + (PAD_BOTTOM + self.cfg.edge_gap) * self.scale);
         up <= bar.max(icon)
     }
 
@@ -630,7 +909,11 @@ impl Dock {
         let dragging = self.press.as_ref().is_some_and(|p| p.dragging);
         let away = self.fullscreen || self.peek.is_some();
         if !self.menu_open && !dragging {
-            let over = !away && self.is_over();
+            let on_dock = !away && self.is_over();
+            let over = on_dock || (!away && self.in_panel());
+            if on_dock || !over {
+                self.aim = self.cursor_x();
+            }
             if self.hover && !over {
                 self.left_at = Some(now);
             }
@@ -641,7 +924,12 @@ impl Dock {
         moving |= approach(&mut self.amount, magnify as u8 as f32, 16.0, dt);
 
         let mut hide = away;
-        if self.cfg.autohide && !self.hover && !self.menu_open && !dragging {
+        let tuck = match self.cfg.hiding {
+            Hiding::Never => false,
+            Hiding::Always => true,
+            Hiding::Smart => self.covered,
+        };
+        if tuck && !self.hover && !self.menu_open && !dragging {
             let lingering = self.left_at.is_some_and(|t| (now - t).as_secs_f32() < LINGER);
             moving |= lingering;
             hide |= !lingering;
@@ -651,7 +939,7 @@ impl Dock {
         let held = self.press.as_ref().filter(|p| p.dragging).map(|p| p.id);
         let held_inside = held.is_some() && self.held_inside();
         for it in &mut self.items {
-            let present = !it.leaving && (it.art.is_some() || it.kind == Kind::Line);
+            let present = !it.leaving && it.ready();
             let present = present && (held != Some(it.id) || held_inside);
             moving |= approach(&mut it.presence, present as u8 as f32, 13.0, dt);
             moving |= approach(&mut it.drift.0, 0.0, 14.0, dt);
@@ -667,10 +955,11 @@ impl Dock {
         });
 
         let m = self.metrics();
-        self.layout = layout::arrange(&m, &self.slots(), self.cursor_x(), self.amount);
+        let aim = if dragging { self.cursor_x() } else { self.aim };
+        self.layout = layout::arrange(&m, &self.slots(), aim, self.amount);
         let (mid, s) = (self.middle(), self.scale);
-        let bar_top = self.canvas_height - FLOAT * s - self.bar_height();
-        let floor = self.canvas_height - (FLOAT + PAD_BOTTOM) * s;
+        let bar_top = self.canvas_height - self.cfg.edge_gap * s - self.bar_height();
+        let floor = self.canvas_height - (self.cfg.edge_gap + PAD_BOTTOM) * s;
         self.gfx.place_bar(&Bar {
             left: mid + self.layout.left,
             width: self.layout.right - self.layout.left,
@@ -711,10 +1000,11 @@ impl Dock {
                 (x, y) = (hand_x, hand_y + size / 2.0);
             }
             self.gfx.place(&mut it.sprite, x, y, size, self.size)?;
-            let lit = !it.wins.is_empty() && held != Some(it.id) && it.presence > 0.6;
-            self.gfx.place_dot(&it.sprite, lit, mid + p.center, self.canvas_height - (FLOAT + PAD_BOTTOM * 0.48) * s, s)?;
+            let lit = self.cfg.running_dots && !it.wins.is_empty() && held != Some(it.id) && it.presence > 0.6;
+            self.gfx.place_dot(&it.sprite, lit, mid + p.center, self.canvas_height - (self.cfg.edge_gap + PAD_BOTTOM * 0.48) * s, s)?;
         }
 
+        moving |= self.mind_panel(now, away || dragging || self.menu_open)?;
         self.place_label(mid, floor, dragging)?;
         self.place_input();
         // Games run best with nothing at all on top of them.
@@ -733,7 +1023,7 @@ impl Dock {
     }
 
     fn place_label(&mut self, mid: f32, floor: f32, dragging: bool) -> Result<()> {
-        let target = (self.hover && !self.menu_open && !dragging && self.slide < 0.3)
+        let target = (self.hover && self.open.is_none() && !self.menu_open && !dragging && self.slide < 0.3)
             .then(|| self.under_cursor())
             .flatten()
             .filter(|&i| self.items[i].kind != Kind::Line);
@@ -746,7 +1036,17 @@ impl Dock {
         let it = &self.items[i];
         let text = match it.kind {
             Kind::Calendar => format!("{}, {}", local_date(w!("dddd d MMMM")), local_time()),
-            _ => it.name.clone(),
+            Kind::Weather => match (&self.cfg.place, self.current_weather()) {
+                (Some(p), Some(w)) => {
+                    format!("{}: {}, {}", short(&p.name), weather::degrees(w.celsius, self.fahrenheit()), w.words)
+                }
+                (Some(p), None) => format!("{}: no weather yet", short(&p.name)),
+                _ => "Weather".into(),
+            },
+            _ => match self.cfg.icons.get(&it.key()) {
+                Some(i) if !i.name.is_empty() => i.name.clone(),
+                _ => it.name.clone(),
+            },
         };
         if self.label.as_ref().is_none_or(|(id, t, ..)| *id != it.id || *t != text) {
             let (w, h) = self.gfx.set_label(&text, self.scale, &self.palette)?;
@@ -758,17 +1058,239 @@ impl Dock {
         self.gfx.place_label(x, floor - p.size - h - 7.0 * self.scale)
     }
 
+    // ---- Panels --------------------------------------------------------------------
+
+    fn in_panel(&self) -> bool {
+        let c = self.cursor;
+        self.open.as_ref().is_some_and(|o| {
+            c.x >= o.area.left && c.x < o.area.right && c.y >= o.area.top && c.y < o.area.bottom
+        })
+    }
+
+    /// Opens an app's previews once the cursor has settled on it, and closes
+    /// whatever is open once it has left. Says whether it is waiting for either.
+    fn mind_panel(&mut self, now: Instant, never: bool) -> Result<bool> {
+        if never {
+            self.close_panel();
+            self.resting = None;
+            return Ok(false);
+        }
+        let inside = self.in_panel();
+        let on = (self.hover && !inside && self.slide < 0.3 && self.press.is_none()).then(|| self.under_cursor()).flatten();
+        let id = on.map(|i| self.items[i].id);
+        if self.resting.map(|r| r.0) != id {
+            self.resting = id.map(|id| (id, now));
+        }
+        if !inside && self.clicked != id {
+            self.clicked = None;
+        }
+        let wanted = on.filter(|&i| self.clicked != Some(self.items[i].id)).filter(|&i| {
+            let n = self.items[i].wins.len();
+            match self.cfg.previews {
+                Previews::Always => n > 0,
+                Previews::Several => n > 1,
+                Previews::Never => false,
+            }
+        });
+        let opened = self.open.as_ref().map(|o| o.id);
+        if let (Some(i), Some((id, since))) = (wanted, self.resting) {
+            if opened == Some(id) {
+                self.away_since = None;
+                return Ok(false);
+            }
+            // Once one is open, moving along the dock switches at once.
+            let patience = if opened.is_some() { 0.08 } else { 0.4 };
+            if (now - since).as_secs_f32() < patience {
+                return Ok(true);
+            }
+            self.away_since = None;
+            self.open_windows(i)?;
+            return Ok(false);
+        }
+        if opened.is_none() {
+            return Ok(false);
+        }
+        if inside || opened == id {
+            self.away_since = None;
+            return Ok(false);
+        }
+        let since = *self.away_since.get_or_insert(now);
+        if (now - since).as_secs_f32() > 0.25 {
+            self.close_panel();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn close_panel(&mut self) {
+        self.away_since = None;
+        if self.open.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.pane, SW_HIDE);
+            }
+        }
+    }
+
+    /// Puts the panel's window over an icon. `w`, `h` include the shadow.
+    fn place_panel(&self, i: usize, w: f32, h: f32) -> RECT {
+        let s = self.scale;
+        let mid = self.middle() + self.layout.items[i].center;
+        let left = (mid - w / 2.0).clamp(0.0, (self.middle() * 2.0 - w).max(0.0)) as i32 + self.monitor.left;
+        let up = self.zoomed() + (PAD_BOTTOM + self.cfg.edge_gap + 8.0 - PANEL_MARGIN) * s;
+        let bottom = self.monitor.bottom - up as i32;
+        RECT { left, top: bottom - h.ceil() as i32, right: left + w.ceil() as i32, bottom }
+    }
+
+    fn reveal_panel(&self, r: RECT) {
+        unsafe {
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(self.pane, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+        }
+    }
+
+    fn open_windows(&mut self, i: usize) -> Result<()> {
+        let s = self.scale;
+        let (pad, gap, head, height) = (8.0 * s, 8.0 * s, 24.0 * s, 124.0 * s);
+        let m = PANEL_MARGIN * s;
+        let it = &self.items[i];
+        let id = it.id;
+        let wins: Vec<&Win> = it.wins.iter().take(10).collect();
+        let shapes: Vec<_> = wins.iter().map(|w| wins::shape(w.hwnd)).collect();
+        let room = self.middle() * 2.0 - (m + pad) * 2.0 - 16.0 * s;
+        let sizes = layout::previews(&shapes, height, gap + pad * 2.0, room);
+
+        let mut x = m + pad / 2.0;
+        let mut tall = 0f32;
+        let cells: Vec<Cell> = wins
+            .iter()
+            .zip(&sizes)
+            .map(|(w, &(pw, ph))| {
+                let all = D2D_RECT_F { left: x, top: m + pad / 2.0, right: x + pw + pad * 2.0, bottom: m + pad * 1.5 + head + ph };
+                let picture = D2D_RECT_F { left: x + pad, top: all.top + head, right: x + pad + pw, bottom: all.top + head + ph };
+                let close = D2D_RECT_F { left: picture.right - 16.0 * s, top: all.top + 4.0 * s, right: picture.right, bottom: all.top + 20.0 * s };
+                x = all.right;
+                tall = tall.max(all.bottom);
+                Cell { title: w.title.clone(), all, picture, close }
+            })
+            .collect();
+        let size = (x + pad / 2.0 + m, tall + pad / 2.0 + m);
+
+        let windows: Vec<Preview> = wins
+            .iter()
+            .zip(&cells)
+            .map(|(w, c)| {
+                let live = unsafe { DwmRegisterThumbnail(self.pane, wins::hwnd(w.hwnd)) }.ok();
+                if let Some(t) = live {
+                    let p = &c.picture;
+                    let show = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
+                        rcDestination: RECT { left: p.left as i32, top: p.top as i32, right: p.right as i32, bottom: p.bottom as i32 },
+                        opacity: 255,
+                        fVisible: true.into(),
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = DwmUpdateThumbnailProperties(t, &show);
+                    }
+                }
+                Preview { hwnd: w.hwnd, title: w.title.clone(), live }
+            })
+            .collect();
+        self.gfx.show_windows(&self.panel, size, s, &self.palette, &cells, None)?;
+        let area = self.place_panel(i, size.0, size.1);
+        self.open = Some(Open { id, windows, cells, size, area, over: None });
+        self.reveal_panel(area);
+        Ok(())
+    }
+
+    /// Windows opened, closed or renamed while their previews are showing.
+    fn follow_windows(&mut self) -> Result<()> {
+        let Some(o) = self.open.as_ref().filter(|o| !o.windows.is_empty()) else { return Ok(()) };
+        let Some(i) = self.items.iter().position(|i| i.id == o.id) else {
+            self.close_panel();
+            return Ok(());
+        };
+        // Order changes with every click and doesn't matter here.
+        let same = self.items[i].wins.len() == o.windows.len()
+            && o.windows.iter().all(|p| self.items[i].wins.iter().any(|w| w.hwnd == p.hwnd && w.title == p.title));
+        if same {
+            return Ok(());
+        }
+        if self.items[i].wins.is_empty() {
+            self.close_panel();
+            return Ok(());
+        }
+        self.open_windows(i)
+    }
+
+    fn open_forecast(&mut self, i: usize) -> Result<()> {
+        let (Some(place), Some(w)) = (self.cfg.place.clone(), self.current_weather().cloned()) else { return Ok(()) };
+        let (s, f) = (self.scale, self.fahrenheit());
+        let deg = |c| weather::degrees(c, f);
+        let look = tiles::Look { style: tiles::Style::Original, scale: 100 };
+        let side = (40.0 * s) as u32;
+        let rows: Vec<_> = w
+            .days
+            .iter()
+            .enumerate()
+            .map(|(n, d)| {
+                let name = if n == 0 { "Today".into() } else { local_weekday(d.weekday) };
+                (name, tiles::own(Own::Weather(d.sky), side, look, tiles::Choice::Auto).0, deg(d.low), deg(d.high))
+            })
+            .collect();
+        let words = format!("{}, feels like {}", capital(w.words), deg(w.feels));
+        let m = PANEL_MARGIN * s;
+        let size = (232.0 * s + m * 2.0, (116.0 + 26.0 * rows.len() as f32) * s + m * 2.0);
+        self.gfx.show_forecast(&self.panel, size, s, &self.palette, [&place.name, &deg(w.celsius), &words], &rows)?;
+        let area = self.place_panel(i, size.0, size.1);
+        self.open = Some(Open { id: self.items[i].id, windows: vec![], cells: vec![], size, area, over: None });
+        self.reveal_panel(area);
+        Ok(())
+    }
+
+    /// The window under the cursor, and whether it is on the close button.
+    fn panel_cell(&self) -> Option<(usize, bool)> {
+        let o = self.open.as_ref()?;
+        let (x, y) = ((self.cursor.x - o.area.left) as f32, (self.cursor.y - o.area.top) as f32);
+        let inside = |r: &D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        o.cells.iter().position(|c| inside(&c.all)).map(|i| (i, inside(&o.cells[i].close)))
+    }
+
+    fn panel_move(&mut self) {
+        self.dirty = true;
+        unsafe {
+            let _ = GetCursorPos(&mut self.cursor);
+        }
+        let over = self.panel_cell().map(|c| c.0);
+        if let Some(o) = self.open.as_mut().filter(|o| o.over != over && !o.cells.is_empty()) {
+            o.over = over;
+            let _ = self.gfx.show_windows(&self.panel, o.size, self.scale, &self.palette, &o.cells, over);
+        }
+    }
+
+    fn panel_click(&mut self, middle: bool) {
+        self.panel_move();
+        let Some((i, on_close)) = self.panel_cell() else { return self.close_panel() };
+        let Some(h) = self.open.as_ref().map(|o| o.windows[i].hwnd) else { return };
+        if middle || on_close {
+            wins::close(h);
+        } else {
+            wins::activate(h);
+            self.close_panel();
+        }
+    }
+
     /// The canvas lets clicks through, so a second, invisible window sits exactly
     /// over the dock to catch them. It reaches the screen edge: slamming the
     /// mouse down has to hit an icon.
     fn place_input(&mut self) {
         let (mid, m) = (self.middle(), self.monitor);
         let up = if self.slide > 0.5 {
-            if self.cfg.autohide && self.peek.is_none() && !self.fullscreen { 2.0 } else { 0.0 }
+            if self.cfg.hiding != Hiding::Never && self.peek.is_none() && !self.fullscreen { 2.0 } else { 0.0 }
         } else if self.hover {
-            (self.bar_height() + FLOAT * self.scale).max(self.zoomed() + (PAD_BOTTOM + FLOAT) * self.scale)
+            (self.bar_height() + self.cfg.edge_gap * self.scale).max(self.zoomed() + (PAD_BOTTOM + self.cfg.edge_gap) * self.scale)
         } else {
-            self.bar_height() + FLOAT * self.scale
+            self.bar_height() + self.cfg.edge_gap * self.scale
         };
         let r = RECT {
             left: m.left + (mid + self.layout.left).floor() as i32,
@@ -789,7 +1311,7 @@ impl Dock {
     // ---- Mouse -----------------------------------------------------------------------
 
     fn held_inside(&self) -> bool {
-        self.cursor_up() < self.bar_height() + (FLOAT + 40.0) * self.scale
+        self.cursor_up() < self.bar_height() + (self.cfg.edge_gap + 40.0) * self.scale
     }
 
     fn mouse_down(&mut self) {
@@ -873,10 +1395,10 @@ impl Dock {
         // Fly home from wherever it was let go.
         if let Some(i) = self.items.iter().position(|i| i.id == p.id) {
             let l = layout::arrange(&self.metrics(), &self.slots(), 0.0, 0.0);
-            let floor = (FLOAT + PAD_BOTTOM) * self.scale;
+            let floor = (self.cfg.edge_gap + PAD_BOTTOM) * self.scale;
             self.items[i].drift = (self.cursor_x() - l.items[i].center, floor - self.cursor_up() + self.size / 2.0);
         }
-        self.save();
+        self.save_pins();
     }
 
     fn unpin(&mut self, i: usize) {
@@ -893,19 +1415,32 @@ impl Dock {
             Kind::App => 2,
             Kind::Line => 3,
             Kind::Controls => 4,
-            Kind::Calendar => 5,
-            Kind::Bin => 6,
+            Kind::Weather => 5,
+            Kind::Calendar => 6,
+            Kind::Bin => 7,
         });
     }
 
     fn click(&mut self, i: usize, new_window: bool) {
         let win11 = is_windows_11();
+        if self.items[i].kind == Kind::App {
+            self.close_panel();
+            self.clicked = Some(self.items[i].id);
+        }
         let it = &self.items[i];
         match it.kind {
             Kind::Launchpad => shell::press(&[VK_LWIN]),
             Kind::Controls => shell::press(&[VK_LWIN, VK_A]),
             Kind::Calendar if win11 => shell::press(&[VK_LWIN, VK_N]),
             Kind::Calendar => shell::press(&[VK_LWIN, VK_MENU, VK_D]),
+            Kind::Weather if self.cfg.place.is_none() => settings::open(Some(settings::WEATHER_PAGE)),
+            Kind::Weather => {
+                if self.open.is_some() {
+                    self.close_panel();
+                } else {
+                    let _ = self.open_forecast(i);
+                }
+            }
             Kind::Bin => shell::open(shell::BIN, ""),
             Kind::Line => {}
             Kind::App if it.wins.is_empty() || new_window => self.launch(i),
@@ -927,7 +1462,9 @@ impl Dock {
         let it = &mut self.items[i];
         if let Some(l) = &it.launch {
             shell::open(&l.target, &l.args);
-            it.hop = Some(Hop { since: Instant::now(), until_more_than: Some(it.wins.len()) });
+            if self.cfg.bounce {
+                it.hop = Some(Hop { since: Instant::now(), until_more_than: Some(it.wins.len()) });
+            }
             self.dirty = true;
         }
     }
@@ -935,7 +1472,7 @@ impl Dock {
     fn attention(&mut self, h: isize) {
         let front = wins::foreground().0 as isize;
         if let Some(it) = self.items.iter_mut().find(|i| i.wins.iter().any(|w| w.hwnd == h)) {
-            if it.hop.is_none() && h != front {
+            if self.cfg.bounce && it.hop.is_none() && h != front {
                 it.hop = Some(Hop { since: Instant::now(), until_more_than: None });
                 self.dirty = true;
             }
@@ -970,7 +1507,7 @@ impl Dock {
             }
         }
         self.group_pins();
-        self.save();
+        self.save_pins();
         let _ = self.refresh();
     }
 
@@ -988,7 +1525,7 @@ impl Dock {
         let tallest = self.layout.items.iter().map(|p| p.size).fold(self.size, f32::max);
         let size = at.filter(|_| !on_line).map_or(tallest, |p| p.size);
         let x = at.map_or(self.cursor_x(), |p| p.center) + self.middle();
-        let y = self.monitor.bottom - (size + (PAD_BOTTOM + FLOAT + 10.0) * self.scale) as i32;
+        let y = self.monitor.bottom - (size + (PAD_BOTTOM + self.cfg.edge_gap + 10.0) * self.scale) as i32;
         let it = i.map(|i| &self.items[i]);
         let mut list = vec![];
         match it.map(|i| i.kind) {
@@ -1020,6 +1557,7 @@ impl Dock {
                 if self.file_of(it).is_some() {
                     list.push(item("Show in File Explorer", Action::Reveal));
                 }
+                list.push(item("Change Icon…", Action::Icon));
                 if !it.wins.is_empty() {
                     list.push(Entry::Line);
                     let stuck = it.wins.iter().any(|w| wins::hung(w.hwnd));
@@ -1034,10 +1572,13 @@ impl Dock {
                     ticked: false,
                     enabled: self.bin_empty != Some(true),
                 });
+                list.push(Entry::Line);
+                list.push(item("Change Icon…", Action::Icon));
             }
             _ => {
                 let c = &self.cfg;
-                list.push(item(if c.autohide { "Turn Hiding Off" } else { "Turn Hiding On" }, Action::ToggleHiding));
+                let hides = c.hiding != Hiding::Never;
+                list.push(item(if hides { "Turn Hiding Off" } else { "Turn Hiding On" }, Action::ToggleHiding));
                 list.push(item(
                     if c.magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
                     Action::ToggleMagnify,
@@ -1050,6 +1591,9 @@ impl Dock {
                 list.push(Entry::Line);
                 list.push(item("Show Tray Icons", Action::Taskbar));
                 list.push(tick("Open at Login", Action::ToggleLogin, setup::opens_at_login()));
+                if it.is_some_and(|i| i.kind != Kind::Line) {
+                    list.push(item("Change Icon…", Action::Icon));
+                }
                 list.push(item("Dock Settings…", Action::Settings));
                 list.push(Entry::Line);
                 list.push(item("Quit Dock", Action::Exit));
@@ -1071,12 +1615,12 @@ impl Dock {
             (Action::Keep, Some(i)) => {
                 self.items[i].pinned = true;
                 self.group_pins();
-                self.save();
+                self.save_pins();
             }
             (Action::Unpin, Some(i)) => {
                 self.unpin(i);
                 self.group_pins();
-                self.save();
+                self.save_pins();
             }
             (Action::Reveal, Some(i)) => {
                 if let Some(f) = self.file_of(&self.items[i]) {
@@ -1087,30 +1631,19 @@ impl Dock {
             (Action::ForceQuit, Some(i)) => self.items[i].wins.iter().for_each(|w| wins::kill(w.hwnd)),
             (Action::OpenBin, _) => shell::open(shell::BIN, ""),
             (Action::EmptyBin, _) => shell::empty_bin(),
-            (Action::ToggleHiding, _) => {
-                self.cfg.autohide = !self.cfg.autohide;
-                self.update_reserve();
-                self.save();
-            }
-            (Action::ToggleMagnify, _) => {
-                self.cfg.magnify = !self.cfg.magnify;
-                self.size = 0.0;
-                self.save();
-                let _ = self.fit();
-            }
-            (Action::Size(s), _) => {
-                self.cfg.zoomed = (self.cfg.zoomed * s as f32 / self.cfg.size).round();
-                self.cfg.size = s as f32;
-                self.save();
-                let _ = self.fit();
-            }
+            (Action::ToggleHiding, _) => self.change(|c| {
+                c.hiding = if c.hiding == Hiding::Never { Hiding::Always } else { Hiding::Never };
+            }),
+            (Action::ToggleMagnify, _) => self.change(|c| c.magnify = !c.magnify),
+            (Action::Size(s), _) => self.change(|c| {
+                c.zoomed = (c.zoomed * s as f32 / c.size).round();
+                c.size = s as f32;
+            }),
             (Action::ToggleLogin, _) => {
                 let _ = if setup::opens_at_login() { setup::forget_login() } else { setup::install() };
             }
-            (Action::Settings, _) => {
-                self.save();
-                shell::open("notepad.exe", &format!("\"{}\"", config::path().display()));
-            }
+            (Action::Settings, _) => settings::open(None),
+            (Action::Icon, Some(i)) => settings::open(Some(&self.items[i].key())),
             (Action::Taskbar, _) => {
                 self.peek = Some(Instant::now());
                 taskbar::reveal();
@@ -1168,27 +1701,34 @@ impl Dock {
             if let Some(it) = self.items.iter_mut().find(|i| i.kind == Kind::Calendar) {
                 it.art = Some(art);
                 let id = it.id;
-                self.paint(id)?;
+                self.paint(&[id])?;
             }
         }
 
-        let seen = config_time();
-        if seen.is_some() && seen != self.cfg_seen {
-            self.cfg_seen = seen;
-            // A half-typed file is no reason to lose the dock: keep what we have.
-            if let Some(Ok(c)) = Config::load() {
-                if c != self.cfg {
-                    self.cfg = c;
-                    self.relayout()?;
-                    self.populate()?;
-                    self.update_reserve();
-                }
-            }
+        self.reload()?;
+        self.ask_weather();
+        if self.weather.is_some() && self.current_weather().is_none() {
+            self.weather = None;
+            self.show_weather()?;
         }
         if self.seconds % 5 == 0 {
             self.refresh()?;
         }
         Ok(())
+    }
+
+    /// Picks up settings changed in the settings window or by hand.
+    fn reload(&mut self) -> Result<()> {
+        let seen = config_time();
+        if seen.is_none() || seen == self.cfg_seen {
+            return Ok(());
+        }
+        self.cfg_seen = seen;
+        match Config::load() {
+            Some(Ok(c)) => self.apply(c),
+            // A half-typed file is no reason to lose the dock: keep what we have.
+            _ => Ok(()),
+        }
     }
 
     fn check_glass(&mut self) -> Result<()> {
@@ -1200,7 +1740,7 @@ impl Dock {
         let inset = (self.bar_height() * 0.4) as i32;
         let left = self.monitor.left + (self.middle() + self.layout.left) as i32 + inset;
         let width = (self.layout.right - self.layout.left) as i32 - inset * 2;
-        let y = self.monitor.bottom - (FLOAT * self.scale + self.bar_height() - 4.0 * self.scale) as i32;
+        let y = self.monitor.bottom - (self.cfg.edge_gap * self.scale + self.bar_height() - 4.0 * self.scale) as i32;
         let Some(row) = shell::screen_row(left, y, width.max(1)) else { return Ok(()) };
         let real = !self.palette.is_blank_glass(&row);
         self.glass = Some(real);
@@ -1306,6 +1846,37 @@ unsafe extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     LRESULT(0)
 }
 
+unsafe extern "system" fn panel_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+            with(Dock::panel_move);
+        }
+        WM_MOUSELEAVE => {
+            with(Dock::panel_move);
+        }
+        WM_LBUTTONUP => {
+            with(|d| d.panel_click(false));
+        }
+        WM_MBUTTONUP => {
+            with(|d| d.panel_click(true));
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+            return LRESULT(1);
+        }
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
 unsafe extern "system" fn canvas_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     DefWindowProcW(h, msg, wp, lp)
 }
@@ -1319,16 +1890,26 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     match msg {
         MSG_REFRESH => {
             // Windows tend to come and go in bursts.
-            SetTimer(Some(h), TIMER_REFRESH, 60, None);
+            if !REFRESHING.swap(true, Relaxed) {
+                SetTimer(Some(h), TIMER_REFRESH, 60, None);
+            }
         }
         WM_TIMER => match wp.0 {
             TIMER_REFRESH => {
                 let _ = KillTimer(Some(h), TIMER_REFRESH);
+                REFRESHING.store(false, Relaxed);
                 with(Dock::refresh);
             }
             TIMER_BIN => {
                 let _ = KillTimer(Some(h), TIMER_BIN);
                 with(|d| d.check_bin());
+            }
+            TIMER_RESERVE => {
+                let _ = KillTimer(Some(h), TIMER_RESERVE);
+                with(|d| {
+                    d.reserve_later = false;
+                    d.update_reserve();
+                });
             }
             TIMER_SECOND => {
                 with(Dock::second);
@@ -1346,6 +1927,9 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         MSG_REPLY => {
             with(Dock::receive);
         }
+        MSG_RELOAD => {
+            with(Dock::reload);
+        }
         MSG_BIN => {
             SetTimer(Some(h), TIMER_BIN, 300, None);
         }
@@ -1355,6 +1939,9 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     taskbar::conceal();
                 }
             });
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
+            with(Dock::relayout);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with(|d| {
@@ -1406,6 +1993,8 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object
     match event {
         EVENT_OBJECT_SHOW if taskbar::is_taskbar(h) => post(MSG_CONCEAL),
         EVENT_OBJECT_SHOW => {}
+        // Buttons and lists move about inside their windows all the time.
+        EVENT_OBJECT_LOCATIONCHANGE if GetAncestor(h, GA_ROOT) != h => {}
         _ => post(MSG_REFRESH),
     }
 }
@@ -1424,6 +2013,23 @@ fn watch_taskbar() {
     }
 }
 
+/// Windows report every pixel they move, so this only listens when it matters.
+fn watch_moves(on: bool) {
+    thread_local!(static HOOK: RefCell<Option<HWINEVENTHOOK>> = const { RefCell::new(None) });
+    HOOK.with_borrow_mut(|hook| unsafe {
+        if on == hook.is_some() {
+            return;
+        }
+        if let Some(old) = hook.take() {
+            let _ = UnhookWinEvent(old);
+        } else {
+            let how = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let e = EVENT_OBJECT_LOCATIONCHANGE;
+            *hook = Some(SetWinEventHook(e, e, None, Some(on_event), 0, 0, how));
+        }
+    });
+}
+
 fn create(class: PCWSTR, proc: WNDPROC, ex: WINDOW_EX_STYLE) -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -1438,17 +2044,15 @@ pub fn run() -> Result<()> {
         let host = create(HOST_CLASS, Some(host_proc), WS_EX_TOOLWINDOW)?;
         HOST.store(host.0 as isize, Relaxed);
         let canvas = create(CANVAS_CLASS, Some(canvas_proc), base | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP)?;
+        let pane = create(PANEL_CLASS, Some(panel_proc), (base & !WS_EX_LAYERED) | WS_EX_NOREDIRECTIONBITMAP)?;
         let input = create(INPUT_CLASS, Some(input_proc), base | WS_EX_ACCEPTFILES)?;
         INPUT.store(input.0 as isize, Relaxed);
         // Barely there, but enough to count as solid when the mouse asks.
         SetLayeredWindowAttributes(input, COLORREF(0), 1, LWA_ALPHA)?;
         let on = windows::core::BOOL(1);
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            canvas,
-            windows::Win32::Graphics::Dwm::DWMWA_USE_HOSTBACKDROPBRUSH,
-            &on as *const _ as _,
-            4,
-        );
+        for h in [canvas, pane] {
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        }
 
         let mut cfg = match Config::load() {
             Some(Ok(c)) => c,
@@ -1468,7 +2072,7 @@ pub fn run() -> Result<()> {
         };
         cfg.pins.dedup();
 
-        let mut dock = Dock::new(host, input, canvas, cfg)?;
+        let mut dock = Dock::new(host, input, canvas, pane, cfg)?;
         // Only now that there is something to put in its place.
         taskbar::spawn_guard();
         taskbar::hide();
@@ -1480,10 +2084,11 @@ pub fn run() -> Result<()> {
         let _ = ShowWindow(canvas, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(input, SW_SHOWNOACTIVATE);
         let _ = RegisterShellHookWindow(host);
-        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
+        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
             SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         watch_taskbar();
+        watch_moves(with(|d| d.cfg.hiding == Hiding::Smart).unwrap_or(false));
         shell::watch_bin(host, MSG_BIN);
         SetTimer(Some(host), TIMER_SECOND, 1000, None);
 

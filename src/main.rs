@@ -1,17 +1,24 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod art;
 mod config;
 mod ident;
 mod layout;
 mod pixels;
+mod tiles;
+mod weather;
 
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod net;
+#[cfg(windows)]
 mod render;
+#[cfg(windows)]
+mod settings;
 #[cfg(windows)]
 mod setup;
 #[cfg(windows)]
@@ -48,6 +55,7 @@ fn main() {
             taskbar::restore();
             Ok(())
         }
+        Some("--settings") => settings::run(args.get(1).cloned()),
         Some("--quit") => {
             setup::quit_running();
             Ok(())
@@ -66,7 +74,9 @@ fn main() {
         },
     };
     if let Err(e) = result {
-        taskbar::restore();
+        if args.is_empty() {
+            taskbar::restore();
+        }
         unsafe { MessageBoxW(None, &wins::wide(&e), w!("Dock"), MB_ICONERROR) };
     }
 }

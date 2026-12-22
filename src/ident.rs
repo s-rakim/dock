@@ -34,6 +34,11 @@ impl Ident {
         id
     }
 
+    /// What settings for this app are filed under.
+    pub fn key(&self) -> Option<&str> {
+        self.aumid.as_deref().or(self.exe.as_deref())
+    }
+
     pub fn is_runtime(&self) -> bool {
         self.exe.as_deref().is_some_and(|e| RUNTIMES.contains(&file_name(e)))
     }

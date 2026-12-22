@@ -4,14 +4,15 @@ use crate::{
     config::{self, Pin},
     ident::{self, Ident},
     pixels::Image,
-    wins::{text, wide},
+    wins::{self, text, wide, Win},
 };
 use std::{ffi::c_void, fs, mem::size_of, path::Path, thread};
 use windows::{
     core::{w, Interface, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Globalization::GetUserDefaultGeoName,
+        Graphics::{Gdi::*, Imaging::*},
         Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription},
         System::{Com::*, Registry::*},
         UI::{
@@ -111,6 +112,41 @@ pub fn icon(path: &str) -> Option<Image> {
     }
 }
 
+/// The picture for an icon: a file, or the one that comes with the dock.
+pub fn picture(path: &str) -> Option<Image> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file = if path == config::FINDER {
+            let stream = wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(include_bytes!("../assets/finder.png")).ok()?;
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?
+        } else {
+            wic.CreateDecoderFromFilename(&wide(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?
+        };
+        decode(&wic, &file)
+    }
+}
+
+/// Any picture Windows can decode, scaled down to a size worth keeping around.
+fn decode(wic: &IWICImagingFactory, file: &IWICBitmapDecoder) -> Option<Image> {
+    unsafe {
+        let frame = file.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let k = (512.0 / w.max(h).max(1) as f32).min(1.0);
+        let (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+        let convert = wic.CreateFormatConverter().ok()?;
+        convert
+            .Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+            .ok()?;
+        let scaled = wic.CreateBitmapScaler().ok()?;
+        scaled.Initialize(&convert, w, h, WICBitmapInterpolationModeFant).ok()?;
+        let mut data = vec![0; (w * h * 4) as usize];
+        scaled.CopyPixels(std::ptr::null(), w * 4, &mut data).ok()?;
+        Some(Image { width: w, height: h, data })
+    }
+}
+
 /// The icon a window shows in its own title bar.
 pub fn window_icon(h: isize) -> Option<Image> {
     unsafe {
@@ -201,6 +237,13 @@ pub fn screen_row(x: i32, y: i32, width: i32) -> Option<Image> {
     }
 }
 
+/// The few countries that measure warmth their own way.
+pub fn uses_fahrenheit() -> bool {
+    let mut buf = [0u16; 16];
+    unsafe { GetUserDefaultGeoName(&mut buf) };
+    ["US", "BS", "BZ", "KY", "LR", "PW", "FM", "MH"].contains(&from_wide(&buf).as_str())
+}
+
 pub fn bin_is_empty() -> bool {
     let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
     unsafe { SHQueryRecycleBinW(None, &mut info).is_err() || info.i64NumItems == 0 }
@@ -281,6 +324,37 @@ fn newest_squirrel(updater: &str, name: &str) -> Option<String> {
 pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
+}
+
+/// What to call a running app, how to start it again, and its icon.
+pub fn describe(win: &Win) -> (Option<Pin>, Option<Image>) {
+    let app = win.aumid.as_ref().map(|a| format!("{APPS}{a}")).filter(|p| exists(p));
+    let launch = match wins::relaunch(win.hwnd) {
+        Some((cmd, name)) if app.is_none() => {
+            let (target, args) = split_command(&cmd);
+            Some(Pin { name: name.unwrap_or_else(|| win.title.clone()), target, args })
+        }
+        _ => app.or(win.exe.clone()).map(|target| Pin {
+            name: display_name(&target).unwrap_or_else(|| win.title.clone()),
+            target,
+            args: String::new(),
+        }),
+    };
+    let own = win.ident.is_runtime() || launch.as_ref().is_some_and(|l| !l.args.is_empty());
+    let from_target = || launch.as_ref().and_then(|l| icon(&l.target));
+    let from_window = || window_icon(win.hwnd);
+    let image = if own { from_window().or_else(from_target) } else { from_target().or_else(from_window) };
+    (launch, image.or_else(generic_icon))
+}
+
+/// `"C:\a b\app.exe" --flag` → program and arguments.
+fn split_command(cmd: &str) -> (String, String) {
+    let cmd = cmd.trim();
+    let (exe, args) = match cmd.strip_prefix('"') {
+        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
+        None => cmd.split_once(' ').unwrap_or((cmd, "")),
+    };
+    (exe.into(), args.trim().into())
 }
 
 /// Everything pinned to the taskbar, left to right.

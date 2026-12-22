@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:">
+<title>Dock Settings</title>
+<style>/*style*/</style>
+</head>
+<body>
+<div class="window">
+  <div class="traffic">
+    <button class="light light-close" data-window="close" aria-label="Close"><svg viewBox="0 0 12 12"><path d="M3.5 3.5l5 5m0-5l-5 5" stroke="#4c0002" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+    <button class="light light-minimize" data-window="minimize" aria-label="Minimize"><svg viewBox="0 0 12 12"><path d="M2.5 6h7" stroke="#995700" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    <button class="light light-zoom" data-window="zoom" aria-label="Zoom"><svg viewBox="0 0 12 12"><path d="M9.5 2.5v4l-4-4zM2.5 9.5v-4l4 4z" fill="#006500"/></svg></button>
+  </div>
+  <aside class="sidebar" data-drag>
+    <nav aria-label="Sections"></nav>
+    <p class="sidebar-version"><span>Dock</span><span id="version"></span></p>
+  </aside>
+  <main class="content">
+    <h1 class="content-title" data-drag></h1>
+    <div class="content-body"></div>
+  </main>
+</div>
+<div class="edges" aria-hidden="true"><i data-edge="top"></i><i data-edge="bottom"></i><i data-edge="left"></i><i data-edge="right"></i><i data-edge="topleft"></i><i data-edge="topright"></i><i data-edge="bottomleft"></i><i data-edge="bottomright"></i></div>
+<script>/*script*/</script>
+</body>
+</html>
