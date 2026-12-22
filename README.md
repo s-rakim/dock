@@ -8,7 +8,7 @@ Hides the Windows taskbar and puts a Mac-style dock in its place. One file, no i
 
 ## Running it
 
-Download [Dock.exe](https://github.com/s-rakim/dock/releases/latest/download/Dock.exe) ([ARM version](https://github.com/s-rakim/dock/releases/latest/download/Dock-arm64.exe)) and open it. The apps pinned to your taskbar move over on first run.
+Download [Dock.exe](https://github.com/s-rakim/dock/releases/latest/download/Dock.exe) and open it. (There is also a [native build for ARM PCs](https://github.com/s-rakim/dock/releases/latest/download/Dock_ARM64.exe), such as Snapdragon laptops. It won't open on any other.) The apps pinned to your taskbar move over on first run.
 
 The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**.
 

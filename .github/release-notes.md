@@ -1,6 +1,6 @@
 A settings window, your own icons, window previews and weather.
 
-**Download `Dock.exe`** and open it, or `Dock-arm64.exe` on an ARM machine. If Dock is already running, quit it first. Your pinned apps and settings carry over.
+**Download `Dock.exe`** and open it. `Dock_ARM64.exe` is only for PCs with an ARM chip, such as Snapdragon laptops; anywhere else Windows says it can't run. If Dock is already running, quit it first. Your pinned apps and settings carry over.
 
 - **Settings window**: right-click the line near the right end of the dock
 - **Icons your way**: five styles, tile size, and for any icon your own picture, tile color and name

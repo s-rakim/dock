@@ -92,6 +92,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.number }}
         run: |
           mv built/Dock-x64/Dock.exe Dock.exe
-          mv built/Dock-arm64/Dock.exe Dock-arm64.exe
-          gh release create "v$VERSION" Dock.exe Dock-arm64.exe --target "$GITHUB_SHA" \
+          # GitHub lists files by name, and most people take the first one. The
+          # underscore puts this after Dock.exe, which runs on every PC.
+          mv built/Dock-arm64/Dock.exe Dock_ARM64.exe
+          gh release create "v$VERSION" Dock.exe Dock_ARM64.exe --target "$GITHUB_SHA" \
             --title "Dock $VERSION" --notes-file .github/release-notes.md
