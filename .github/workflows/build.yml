@@ -1,0 +1,55 @@
+name: build
+
+on: [push, pull_request]
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with: &cached
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with: *cached
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dock-${{ matrix.arch }}
+          path: target/release/Dock.exe
+      # These machines have no GPU, so Windows skips blur. One is made to do it
+      # anyway, so that both looks get tested.
+      - name: Force blur
+        if: matrix.arch == 'x64'
+        shell: powershell
+        run: |
+          Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\Dwm ForceEffectMode 2 -Type DWord
+          Stop-Process -Name dwm -Force
+          Start-Sleep 5
+      - name: Try it on this desktop
+        timeout-minutes: 5
+        shell: powershell
+        run: tests\desktop.ps1 -Exe target\release\Dock.exe -Out shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.arch }}
+          path: shots
