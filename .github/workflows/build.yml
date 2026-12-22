@@ -53,3 +53,40 @@ jobs:
         with:
           name: shots-${{ matrix.arch }}
           path: shots
+
+  # Publishes what was just built and tested, whenever the version in Cargo.toml
+  # is one that hasn't been released yet.
+  release:
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for a new version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "number=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "v$version is already out"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.new
+        with:
+          pattern: Dock-*
+          path: built
+      - name: Publish
+        if: steps.version.outputs.new
+        env:
+          VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          mv built/Dock-x64/Dock.exe Dock.exe
+          mv built/Dock-arm64/Dock.exe Dock-arm64.exe
+          gh release create "v$VERSION" Dock.exe Dock-arm64.exe --target "$GITHUB_SHA" \
+            --title "Dock $VERSION" --notes-file .github/release-notes.md

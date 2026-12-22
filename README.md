@@ -8,7 +8,7 @@ Hides the Windows taskbar and puts a Mac-style dock in its place. One file, no i
 
 ## Running it
 
-Open the latest passing run under [Actions](https://github.com/s-rakim/dock/actions), download `Dock-x64` (`Dock-arm64` for ARM machines), unzip and open `Dock.exe`. The apps pinned to your taskbar move over on first run.
+Download [Dock.exe](https://github.com/s-rakim/dock/releases/latest/download/Dock.exe) ([ARM version](https://github.com/s-rakim/dock/releases/latest/download/Dock-arm64.exe)) and open it. The apps pinned to your taskbar move over on first run.
 
 The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**.
 
@@ -68,6 +68,6 @@ A second, idle copy of the program waits in the background and restores the task
 cargo build --release
 ```
 
-Rust 1.85 or newer. Every push is built for x64 and ARM, then [run on a real desktop](tests/desktop.ps1): the script clicks and drags its way around the dock, crashes it, and checks the taskbar comes back.
+Rust 1.85 or newer. Every push is built for x64 and ARM, then [run on a real desktop](tests/desktop.ps1): the script clicks and drags its way around the dock, crashes it, and checks the taskbar comes back. When the version in `Cargo.toml` is new, the result is published as a release.
 
 MIT licensed. Not affiliated with Apple or Microsoft.
