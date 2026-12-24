@@ -1,15 +1,22 @@
-A menu bar with everything the taskbar used to show, an island, and liquid glass.
+Everything that was off on Windows 10, more on the menu bar, and icons without tiles.
 
-If you have 1.2.0, it updates itself. Otherwise **download `Dock.exe`** and open it. `Dock_ARM64.exe` is only for PCs with an ARM chip, such as Snapdragon laptops.
+If you have 1.2.0 or later, it updates itself. Otherwise **download `Dock.exe`** and open it. `Dock_ARM64.exe` is only for PCs with an ARM chip, such as Snapdragon laptops.
 
 **New**
-- **Menu bar** along the top: hidden apps, tray icons, Wi-Fi, sound, battery, date and time, the app you are in, and a Windows menu with Sleep, Restart and Shut Down. Drag its lower edge to resize it
-- **Island** in the middle of it: what is playing, with cover and buttons, and changes of volume and power
-- **Liquid glass**: the dock and its previews are clear, and bend what is behind them at the edges. Light follows the pointer
-- **Background: None** in the settings, under Dock, leaves only the icons
-- **The taskbar stays away** after a restart, instead of showing up until the dock has started
-- All of it can be switched off in the settings, under Dock and Menu Bar
+- **Weather, search and Control Center** on the menu bar, next to the hidden apps. Click the weather for the forecast
+- **Your own apps on the menu bar**: right-click one on the dock and choose Add to Menu Bar, or pick them in the settings
+- **Logos Only** in the settings, under Icons: no tiles anywhere, not even the squares some apps have built into their icon
+- **A gear** instead of the switches on the dock, which opens Settings. The switches are still there, under Icons
+- **Over fullscreen apps**: push the pointer against the bottom edge for a moment and the dock comes up. Switch it off under Windows
 
-Liquid glass needs Windows 11 with transparency effects on. Without, or in battery saver, the dock looks as before.
+**Fixed**
+- The hidden apps opened behind the window in front, so the arrow seemed to do nothing
+- The dock stayed hidden behind windows that are always on top
+- Store apps such as WhatsApp sat on a blue square on Windows 10
+- Frosted glass was a solid bar on Windows 10. Now it is glass
+- Some apps only showed up on the dock once another window opened or closed
+- On Windows 10, Wi-Fi and sound open their own panels instead of the Action Center
 
-The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**. Tested on Windows 11 and Windows Server 2025; Windows 10 should work but is untested.
+Liquid glass asks a lot of older graphics chips. If the dock stutters, frosted glass looks close and runs smoothly.
+
+The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**.
