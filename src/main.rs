@@ -13,9 +13,19 @@ mod weather;
 #[cfg(windows)]
 mod apps;
 #[cfg(windows)]
+mod bar;
+#[cfg(windows)]
 mod dock;
 #[cfg(windows)]
+mod flyout;
+#[cfg(windows)]
+mod glass;
+#[cfg(windows)]
+mod island;
+#[cfg(windows)]
 mod log;
+#[cfg(windows)]
+mod media;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -29,7 +39,11 @@ mod setup;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod status;
+#[cfg(windows)]
 mod taskbar;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
@@ -71,6 +85,7 @@ fn main() {
             Ok(())
         }
         Some("--uninstall") => setup::uninstall().map_err(|e| e.to_string()),
+        Some("--try-glass") => std::process::exit(glass::try_out().is_err() as i32),
         // Puts a program file in place of this one, as an update does.
         Some("--apply") => match args.get(1) {
             Some(new) => setup::apply(std::path::Path::new(new)).map_err(|e| e.to_string()),

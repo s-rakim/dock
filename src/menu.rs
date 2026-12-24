@@ -28,6 +28,16 @@ pub enum Action {
     Icon,
     Taskbar,
     Exit,
+    BarSettings,
+    About,
+    System,
+    Store,
+    TaskManager,
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
 }
 
 pub enum Entry {
@@ -87,14 +97,16 @@ unsafe fn build(entries: Vec<Entry>, actions: &mut Vec<Action>) -> windows::core
     Ok(menu)
 }
 
-/// Blocks until something is picked. `x`, `y`: where the menu's lower middle goes.
-pub fn show(owner: HWND, x: i32, y: i32, entries: Vec<Entry>) -> Option<Action> {
+/// Blocks until something is picked. `x`, `y`: where the menu's lower middle
+/// goes, or its upper left if it hangs down.
+pub fn show(owner: HWND, x: i32, y: i32, down: bool, entries: Vec<Entry>) -> Option<Action> {
     unsafe {
         let mut actions = vec![];
         let menu = build(entries, &mut actions).ok()?;
         let before = GetForegroundWindow();
         let _ = SetForegroundWindow(owner);
-        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON;
+        let side = if down { TPM_LEFTALIGN | TPM_TOPALIGN } else { TPM_CENTERALIGN | TPM_BOTTOMALIGN };
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | side;
         let picked = TrackPopupMenuEx(menu, flags.0, x, y, owner, None).0 as usize;
         let _ = DestroyMenu(menu);
         let _ = SetForegroundWindow(before);

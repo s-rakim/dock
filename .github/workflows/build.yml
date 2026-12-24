@@ -42,7 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-        script: [desktop, apps, updates, overair, settings]
+        script: [desktop, look, bar, apps, updates, overair, settings]
     runs-on: ${{ matrix.arch == 'x64' && 'windows-latest' || 'windows-11-arm' }}
     timeout-minutes: 12
     steps:

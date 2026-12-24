@@ -16,6 +16,7 @@ const COLORS = ["#ffffff", "#3a3a3c", "#ff453a", "#ff9f0a", "#ffd60a", "#30d158"
 const PAGES = {
   icons: ["Icons", ["#ff6b8f", "#e0245e"], '<rect x="6" y="6" width="5" height="5" rx="1.4"/><rect x="13" y="6" width="5" height="5" rx="1.4"/><rect x="6" y="13" width="5" height="5" rx="1.4"/><rect x="13" y="13" width="5" height="5" rx="1.4" opacity=".55"/>'],
   dock: ["Dock", ["#4aa3ff", "#0a6cf0"], '<rect x="4" y="14.5" width="16" height="5" rx="1.6" opacity=".55"/><rect x="6" y="10.5" width="3.4" height="3.4" rx=".9"/><rect x="10.3" y="10.5" width="3.4" height="3.4" rx=".9"/><rect x="14.6" y="10.5" width="3.4" height="3.4" rx=".9"/>'],
+  bar: ["Menu Bar", ["#5b6270", "#2f3440"], '<rect x="4" y="5.500" width="16" height="13" rx="2" opacity=".45"/><rect x="4" y="5.500" width="16" height="4" rx="1.600"/><rect x="9" y="6.400" width="6" height="2.200" rx="1.100" fill="#2f3440"/>'],
   windows: ["Windows", ["#b57bff", "#7d3ff0"], '<rect x="4.500" y="5.500" width="11" height="8.500" rx="1.400" opacity=".55"/><rect x="8.500" y="9.500" width="11" height="9" rx="1.400"/><rect x="8.500" y="9.500" width="11" height="2.200" rx="1" fill="#000" opacity=".18"/>'],
   weather: ["Weather", ["#51aee9", "#2770d3"], '<circle cx="15" cy="9" r="3.600" fill="#ffd60a"/><path d="M8.300 18a3.300 3.300 0 0 1-.4-6.570 4.300 4.300 0 0 1 8.200 1.020A2.800 2.800 0 0 1 15.900 18z"/>'],
   general: ["General", ["#a1a1a6", "#6e6e73"], '<path fill-rule="evenodd" d="M10.700 4.500h2.600l.5 2.100 1.300.55 1.850-1.130 1.830 1.830-1.130 1.850.55 1.300 2.100.5v2.600l-2.100.5-.55 1.300 1.130 1.850-1.830 1.830-1.850-1.130-1.300.55-.5 2.100h-2.600l-.5-2.100-1.300-.55-1.850 1.130-1.830-1.830 1.130-1.850-.55-1.300-2.100-.5v-2.600l2.100-.5.55-1.300-1.130-1.850 1.830-1.830 1.850 1.130 1.300-.55zM12 9.300a2.700 2.700 0 1 0 0 5.400 2.700 2.700 0 0 0 0-5.400z" transform="translate(.3 .3) scale(.975)"/>'],
@@ -203,6 +204,11 @@ const views = {
           ["light", "Light", screen({}, h("span.win"), mini())],
           ["dark", "Dark", screen({}, h("span.win"), mini({ "data-dark": true }))],
         ], (theme) => set({ theme })),
+        choices("Background", c.background, [
+          ["liquid", "Liquid Glass", screen({ "data-lines": true }, mini({ "data-look": "liquid" }))],
+          ["frosted", "Frosted", screen({ "data-lines": true }, mini({ "data-look": "frosted" }))],
+          ["none", "None, just the icons", screen({ "data-lines": true }, mini({ "data-look": "none" }))],
+        ], (background) => set({ background })),
         row("Size", null, slider("Size", c.size, 24, 96, "px", (size) => {
           set({ size, zoomed: Math.max(c.zoomed, size) }, true);
           const z = $("#zoomed"); if (z && +$("input", z).value < size) z.replaceChildren(zoomed(c));
@@ -220,6 +226,23 @@ const views = {
           } }, picOf(key), name);
           return b;
         })))),
+    ];
+  },
+
+  bar(c) {
+    const part = (field, name, hint) => row(name, hint, toggle(name, c[field], (on) => set({ [field]: on })));
+    return [
+      card("",
+        row("Show the menu bar", "Along the top of the screen. Windows' own things open from it, now that the taskbar is gone.",
+          toggle("Show the menu bar", c.menu_bar, (menu_bar) => { set({ menu_bar }); render(); }))),
+      c.menu_bar && card("Looks",
+        row("Height", "Or drag its lower edge.", slider("Height", c.bar_height, 22, 64, "px", (bar_height) => set({ bar_height }, true))),
+        part("island", "Island", "Shows what is playing, and changes of volume and power. Click it to open it.")),
+      c.menu_bar && card("On the bar",
+        part("bar_app", "The app you are in", "With its menu."),
+        part("bar_hidden", "Hidden apps", "Those that live next to the clock on a taskbar."),
+        part("bar_status", "Wi-Fi, sound and battery", "Click for Quick Settings."),
+        part("bar_clock", "Date and time", "Click for notifications and the calendar.")),
     ];
   },
 

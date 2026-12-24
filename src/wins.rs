@@ -299,6 +299,15 @@ pub fn foreground_is_fullscreen(monitor: RECT) -> bool {
     }
 }
 
+/// Open as far as the app knows, but not on screen: on another desktop, say.
+pub fn is_cloaked(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+    }
+    cloaked != 0
+}
+
 pub fn wide(s: &str) -> HSTRING {
     HSTRING::from(s)
 }

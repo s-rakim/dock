@@ -28,7 +28,10 @@ Check 'which Windows will start again' ((Get-ItemProperty $run).Dock -eq "`"$ins
 Check 'without asking about it every time' (-not (Get-Item $installed -Stream Zone.Identifier -ErrorAction SilentlyContinue))
 $first = (Docks)[0].ProcessId
 Download
-Check 'opening it once more shows the settings' (Wait { [U]::IsWindowVisible([U]::FindWindow('DockSettings', [NullString]::Value)) } 15000)
+# Windows takes long over the first web page it ever shows.
+$t = [Diagnostics.Stopwatch]::StartNew()
+$shown = Wait { [U]::IsWindowVisible([U]::FindWindow('DockSettings', [NullString]::Value)) } 60000
+Check "opening it once more shows the settings ($([int]$t.Elapsed.TotalSeconds)s)" $shown
 Check 'and leaves the dock alone' ((Docks)[0].ProcessId -eq $first)
 [U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null
 
@@ -58,20 +61,28 @@ while ($t.ElapsedMilliseconds -lt 7000) {
   if ([U]::IsWindowVisible($bar)) { [U]::GetWindowRect($bar, [ref]$r) | Out-Null; $most = [math]::Max($most, $H - $r.T) }
   Start-Sleep -m 15
 }
-Check 'the new version takes over' ((Alive) -and (Docks)[0].ProcessId -ne $before -and (Get-FileHash $installed).Hash -eq $hash)
+Check 'the new version takes over' ((Replaced $before) -and (Get-FileHash $installed).Hash -eq $hash)
 Check "without the taskbar showing up in between ($most pixels of it in $looks looks)" ($most -le 2)
 Start-Sleep 28
 Check 'and leaves nothing of the old one' (Wait { @(Get-ChildItem (Split-Path $installed)).Count -eq 1 } 15000)
 $fetch = Start-Process $installed -ArgumentList '--fetch-update', '0.1.0' -PassThru; $fetch.WaitForExit(60000) | Out-Null
 $got = "$env:LOCALAPPDATA\Dock\Update\Dock.exe"
-Check 'the latest release can be fetched from GitHub and is genuine' ($fetch.ExitCode -eq 0 -and (Test-Path $got))
+# GitHub answers so many strangers an hour, and these machines share an address.
+$refused = $false
+if ($fetch.ExitCode -ne 0) { try { Invoke-WebRequest https://api.github.com/repos/s-rakim/dock/releases/latest -UseBasicParsing | Out-Null } catch { $refused = [int]$_.Exception.Response.StatusCode -in 403, 429; "    GitHub says: $($_.Exception.Message)" } }
+if ($refused) {
+  '    --    too many requests from here, so the latest release comes straight from its page'
+  New-Item -ItemType Directory -Force (Split-Path $got) | Out-Null
+  $name = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'Dock_ARM64.exe' } else { 'Dock.exe' }
+  Invoke-WebRequest "https://github.com/s-rakim/dock/releases/latest/download/$name" -OutFile $got -UseBasicParsing
+} else { Check 'the latest release can be fetched from GitHub and is genuine' ($fetch.ExitCode -eq 0 -and (Test-Path $got)) }
 if (Test-Path $got) { "    $((Get-Item $got).VersionInfo.FileVersion), $((Get-FileHash $got).Hash)" }
 $fetch = Start-Process $installed -ArgumentList '--fetch-update', '999.0' -PassThru; $fetch.WaitForExit(60000) | Out-Null
 Check 'and is left alone when it is not newer' ($fetch.ExitCode -eq 1)
 
 'A crash'
 $before = (Docks)[0].ProcessId; [Crash]::Now($before)
-Check 'the dock comes back by itself' (Wait { (Alive) -and (Docks)[0].ProcessId -ne $before } 30000)
+Check 'the dock comes back by itself' (Wait { Replaced $before } 30000)
 $before = (Docks)[0].ProcessId; Stop-Process -Id $before -Force; Start-Sleep 4
 Check 'but not when it was ended on purpose' ((Docks).Count -eq 0 -and (Tray))
 

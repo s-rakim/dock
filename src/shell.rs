@@ -168,17 +168,25 @@ pub fn icon(path: &str) -> Option<Image> {
     }
 }
 
+/// From the contents of a file.
+pub fn picture_from(data: &[u8]) -> Option<Image> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(data).ok()?;
+        let file = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        decode(&wic, &file)
+    }
+}
+
 /// The picture for an icon: a file, or the one that comes with the dock.
 pub fn picture(path: &str) -> Option<Image> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file = if path == config::FINDER {
-            let stream = wic.CreateStream().ok()?;
-            stream.InitializeFromMemory(include_bytes!("../assets/finder.png")).ok()?;
-            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?
-        } else {
-            wic.CreateDecoderFromFilename(&wide(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?
-        };
+        if path == config::FINDER {
+            return picture_from(include_bytes!("../assets/finder.png"));
+        }
+        let file = wic.CreateDecoderFromFilename(&wide(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         decode(&wic, &file)
     }
 }
@@ -593,4 +601,32 @@ pub fn starter_pins() -> Vec<Pin> {
         Some(Pin { name, target, args: String::new() })
     })
     .collect()
+}
+
+pub fn lock() {
+    unsafe {
+        let _ = windows::Win32::System::Shutdown::LockWorkStation();
+    }
+}
+
+pub fn sleep() {
+    // Off this thread: it only returns once the computer is awake again.
+    thread::spawn(|| unsafe {
+        let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+    });
+}
+
+/// Asks first. Apps with unsaved work still get their say after that.
+pub fn end_session(question: &str, how: &'static str) {
+    let question = wide(question);
+    thread::spawn(move || unsafe {
+        let style = MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST | MB_DEFBUTTON1;
+        if MessageBoxW(None, &question, w!("Dock"), style) == IDOK {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("shutdown.exe")
+                .args(how.split(' '))
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    });
 }

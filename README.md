@@ -2,9 +2,11 @@
 
 # Dock
 
-Hides the Windows taskbar and puts a Mac-style dock in its place. One file, no installer, nothing to set up, and it keeps itself up to date. Quit it and your taskbar is back exactly as it was.
+Hides the Windows taskbar and puts a Mac-style dock and menu bar in its place. One file, no installer, nothing to set up, and it keeps itself up to date. Quit it and your taskbar is back exactly as it was.
 
 ![The dock with the pointer resting on Notepad, showing its window](assets/screenshot.png)
+
+![The island with a song playing](assets/island.png)
 
 ## Running it
 
@@ -35,12 +37,21 @@ Made for Windows 11. It should run on Windows 10 1903 or later, with a solid bac
 | Rest the pointer on an app | Live previews of its windows. Click one to switch to it, or its red dot to close it |
 | Right-click any icon | **Change Icon…** |
 | Right-click the line | Hiding, magnification, size, settings, quit |
+| Drag the menu bar's lower edge | Make it bigger or smaller |
 
 An app that wants attention hops. The Windows logo opens Start, the switches open Quick Settings, and the date opens notifications and the calendar. The weather opens a forecast, once you have chosen a place.
 
 The dock lives on your main display. Taskbars on other displays are hidden along with it.
 
-Tray icons still live on the real taskbar. **Show Tray Icons** in the right-click menu brings it up until you click elsewhere.
+### The menu bar
+
+What else was on the taskbar is along the top of the screen: the arrow for hidden apps, tray icons that always show, Wi-Fi, sound, battery, date and time. Click them and Windows' own flyouts open underneath. On the left are a Windows menu, with Sleep, Restart and the like, and the app you are in. It writes in black or white, whichever reads better on your wallpaper.
+
+The black pill in the middle is the island. It shows what is playing, and tells you when the volume changes or the charger goes in. Click it for the player, or for a clock when nothing is on.
+
+### Liquid glass
+
+The dock is clear, and its rim bends whatever is behind it. That takes live pictures of the windows underneath, for which it uses a part of Windows that isn't documented. The dock tries it out in a separate process first, again after every Windows update, and falls back to frosted glass if it doesn't work. The pictures are drawn and forgotten, never saved or sent.
 
 ## Settings
 
@@ -49,7 +60,8 @@ Tray icons still live on the real taskbar. **Show Tray Icons** in the right-clic
 Right-click the line and choose **Dock Settings…**. Changes show on the dock as you make them.
 
 - **Icons**: original, light, vivid, dark or tinted, for all of them at once. Pick a single icon to give it your own picture, tile color or name, or drop a picture on it.
-- **Dock**: theme, size, magnification, spacing, distance from the edge, and which built-in icons to show.
+- **Dock**: theme, background (liquid glass, frosted, or none, which leaves only the icons), size, magnification, spacing, distance from the edge, and which built-in icons to show.
+- **Menu Bar**: whether there is one, its height, the island, and what is on it.
 - **Windows**: whether the dock stays, hides, or only makes way for windows that reach it, and when to show previews.
 - **Weather**: the place and the unit. Forecasts come from [Open-Meteo](https://open-meteo.com), which is asked nothing until you search for a place.
 

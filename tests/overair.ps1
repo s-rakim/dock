@@ -64,7 +64,7 @@ try {
   $window = Settings
   Js 'press(".push", "Update to")' | Out-Null
   Check 'a sound one is put in place' (Wait { Has $first } 20000)
-  Check 'and takes over' (Wait { (Alive) -and (Docks)[0].ProcessId -ne $before } 15000)
+  Check 'and takes over' (Wait { Replaced $before } 15000)
   Check 'and the settings come back' (Wait { (Settings) -ne 0 -and (Settings) -ne $window -and [U]::IsWindowVisible((Settings)) } 20000)
   Check 'on the page they were on' ((Attach) -and (Wait { (Said) -match 'Check for Updates' } 10000)); Start-Sleep 1; Shot 'updated'
   [U]::PostMessage((Settings), 0x10, 0, 0) | Out-Null
@@ -76,7 +76,7 @@ try {
   Check 'the next version arrives' (Wait { Test-Path "$env:LOCALAPPDATA\Dock\Update\Dock.exe" } 120000)
   Check 'but not while someone may be working' ((Docks)[0].ProcessId -eq $before -and (Has $first))
   Check 'and is put in place once they are gone' (Wait { Start-Sleep 1; Has $second } 150000)
-  Check 'and takes over' (Wait { (Alive) -and (Docks)[0].ProcessId -ne $before } 15000)
+  Check 'and takes over' (Wait { Replaced $before } 15000)
   "    after $([int]$t.Elapsed.TotalSeconds) seconds"; Shot 'by-itself'
 } finally {
   [IO.File]::WriteAllText($hosts, $was); Stop-Process $server -Force -ErrorAction SilentlyContinue; $cert | Remove-Item; Remove-Item $policy -Force

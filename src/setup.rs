@@ -159,6 +159,13 @@ fn begin(exe: &Path) -> io::Result<()> {
     Command::new(exe).arg("--replace").args(portable).spawn().map(|_| ())
 }
 
+/// Starts over, without the taskbar showing up in between.
+pub fn restart() {
+    if let Ok(this) = std::env::current_exe() {
+        let _ = begin(&this);
+    }
+}
+
 /// Puts a new version in place of this program and lets it take over.
 pub fn apply(new: &Path) -> io::Result<()> {
     let this = std::env::current_exe()?;

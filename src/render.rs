@@ -3,10 +3,12 @@
 
 use crate::{
     art::Painted,
+    config::Background,
+    glass::{Backdrop, Pane},
     pixels::Image,
     tiles::MARGIN,
 };
-use std::mem::ManuallyDrop;
+use std::{cell, mem::ManuallyDrop};
 use windows::{
     core::{w, Interface, Result, HSTRING},
     Foundation::Size,
@@ -18,8 +20,9 @@ use windows::{
             Direct2D::{Common::*, *},
             Direct3D::*,
             Direct3D11::*,
+            DirectComposition::IDCompositionDesktopDevice,
             DirectWrite::*,
-            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
+            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED},
         },
         System::WinRT::{Composition::*, *},
     },
@@ -36,6 +39,9 @@ pub struct Panel {
     back: SpriteVisual,
     outline: CompositionRoundedRectangleGeometry,
     face: SpriteVisual,
+    pane: Option<Pane>,
+    /// Where on the screen its window is.
+    place: cell::Cell<(f32, f32)>,
     _target: DesktopWindowTarget,
 }
 
@@ -58,6 +64,7 @@ pub fn side(tile: f32) -> u32 {
 pub struct Palette {
     pub dark: bool,
     pub blur: bool,
+    pub look: Background,
 }
 
 impl Palette {
@@ -93,10 +100,21 @@ pub struct Bar {
     pub width: f32,
     pub top: f32,
     pub height: f32,
+    /// How far the dock has gone down.
+    pub slide: f32,
+    /// The pointer, and how much light it brings.
+    pub light: (f32, f32, f32),
+}
+
+/// What it takes for liquid glass.
+struct Lens {
+    device: IDCompositionDesktopDevice,
+    backdrop: Backdrop,
+    pane: Pane,
 }
 
 pub struct Renderer {
-    compositor: Compositor,
+    pub compositor: Compositor,
     graphics: CompositionGraphicsDevice,
     d3d: ID3D11Device,
     factory: ID2D1Factory1,
@@ -111,19 +129,24 @@ pub struct Renderer {
     dot_brush: Option<CompositionSurfaceBrush>,
     line: CompositionColorBrush,
     frame_margin: f32,
+    radius: f32,
+    scale: f32,
+    lens: Option<Lens>,
+    /// Where on the screen the canvas starts.
+    canvas: cell::Cell<(f32, f32)>,
     _target: DesktopWindowTarget,
     _queue: DispatcherQueueController,
 }
 
-fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
 }
 
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
 }
 
-fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+pub fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }
 }
 
@@ -131,7 +154,7 @@ fn grow(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by }
 }
 
-fn d3d_device() -> Result<ID3D11Device> {
+pub fn d3d_device() -> Result<ID3D11Device> {
     let create = |kind| {
         let mut device = None;
         unsafe {
@@ -171,18 +194,34 @@ pub fn can_blur() -> bool {
     UISettings::new().and_then(|s| s.AdvancedEffectsEnabled()).unwrap_or(false)
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND) -> Result<Self> {
-        unsafe {
-            let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
-                dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
-            })?;
-            let compositor = Compositor::new()?;
-            let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
+/// The compositor won't work without.
+pub fn queue() -> Result<DispatcherQueueController> {
+    unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        })
+    }
+}
 
+/// Where a window's visuals go.
+pub fn target(c: &Compositor, hwnd: HWND) -> Result<DesktopWindowTarget> {
+    unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true) }
+}
+
+impl Renderer {
+    /// `lens`: get ready for liquid glass, if this Windows can do it.
+    pub fn new(hwnd: HWND, lens: bool) -> Result<Self> {
+        unsafe {
+            let queue = queue()?;
             let d3d = d3d_device()?;
+            let special = lens.then(|| crate::glass::compositor(&d3d.cast()?)).and_then(|c| c.ok());
+            let (compositor, device) = match special {
+                Some((c, d)) => (c, Some(d)),
+                None => (Compositor::new()?, None),
+            };
+            let target = target(&compositor, hwnd)?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let graphics = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)?;
@@ -205,6 +244,14 @@ impl Renderer {
             children.InsertAtTop(&icons)?;
             children.InsertAtTop(&label)?;
             let line = compositor.CreateColorBrush()?;
+            let lens = device.map(|device| -> Result<Lens> {
+                let backdrop = Backdrop::new(&compositor, &device, hwnd)?;
+                let pane = Pane::new(&backdrop)?;
+                pane.visual.SetIsVisible(false)?;
+                children.InsertAtBottom(&pane.visual)?;
+                Ok(Lens { device, backdrop, pane })
+            });
+            let lens = lens.transpose()?;
 
             Ok(Renderer {
                 compositor,
@@ -222,6 +269,10 @@ impl Renderer {
                 dot_brush: None,
                 line,
                 frame_margin: 0.0,
+                radius: 0.0,
+                scale: 1.0,
+                lens,
+                canvas: Default::default(),
                 _target: target,
                 _queue: queue,
             })
@@ -234,6 +285,9 @@ impl Renderer {
             if self.d3d.GetDeviceRemovedReason().is_ok() {
                 return Ok(false);
             }
+            if self.lens.is_some() {
+                return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+            }
             self.d3d = d3d_device()?;
             let d2d = self.factory.CreateDevice(&self.d3d.cast::<IDXGIDevice>()?)?;
             self.graphics.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&d2d)?;
@@ -241,7 +295,85 @@ impl Renderer {
         }
     }
 
-    fn paint(
+    // ---- Liquid glass --------------------------------------------------------
+
+    pub fn has_lens(&self) -> bool {
+        self.lens.is_some()
+    }
+
+    /// Where on the screen the canvas starts.
+    pub fn set_canvas(&self, at: (f32, f32)) {
+        self.canvas.set(at);
+    }
+
+    /// The part of the screen that has glass in it. Says whether that is news.
+    pub fn set_area(&mut self, area: RECT, scale: f32) -> Result<bool> {
+        match &mut self.lens {
+            Some(l) => l.backdrop.set_area(area, scale),
+            None => Ok(false),
+        }
+    }
+
+    /// Catches up with the windows behind these places.
+    pub fn follow(&mut self, places: &[RECT]) -> Result<()> {
+        match &mut self.lens {
+            Some(l) => l.backdrop.follow(places),
+            None => Ok(()),
+        }
+    }
+
+    /// With a lens nothing shows until this is called.
+    pub fn commit(&self) {
+        if let Some(l) = &self.lens {
+            unsafe {
+                let _ = l.device.Commit();
+            }
+        }
+    }
+
+    /// Everything about the glass that doesn't move: the light on its rim, the
+    /// tint, and the shadow underneath.
+    fn draw_glass(&self, c: &ID2D1DeviceContext, body: D2D_RECT_F, radius: f32, scale: f32, p: &Palette, tint: f32) -> Result<()> {
+        unsafe {
+            let plain = |r: u8, a: f32| c.CreateSolidColorBrush(&rgba(r, r, r, a), None);
+            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            c.FillRoundedRectangle(&rounded(body, radius), &if p.dark { plain(16, tint)? } else { plain(255, tint)? });
+            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+
+            // Light gathers inside the rim and fades towards the middle.
+            let depth = (7.0 * scale).round();
+            for i in 0..depth as i32 {
+                let t = i as f32 / depth;
+                let a = (1.0 - t).powi(2) * if p.dark { 0.10 } else { 0.20 };
+                let r = grow(body, -(i as f32 + 0.5));
+                c.DrawRoundedRectangle(&rounded(r, (radius - i as f32 - 0.5).max(1.0)), &plain(255, a)?, 1.0, None);
+            }
+            // The rim itself catches it from the top left, and again opposite.
+            let stops = |list: &[(f32, f32)]| {
+                let list: Vec<_> = list
+                    .iter()
+                    .map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: rgba(255, 255, 255, a) })
+                    .collect();
+                let rt: ID2D1RenderTarget = c.cast()?;
+                rt.CreateGradientStopCollection(&list, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            };
+            let k = if p.dark { 0.72 } else { 1.0 };
+            let along = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: body.left, Y: body.top },
+                endPoint: Vector2 { X: body.right, Y: body.bottom },
+            };
+            let rim = stops(&[(0.0, 0.95 * k), (0.32, 0.55 * k), (0.52, 0.18 * k), (0.72, 0.4 * k), (1.0, 0.85 * k)])?;
+            let rim = c.CreateLinearGradientBrush(&along, None, &rim)?;
+            let px = (1.25 * scale).max(1.0);
+            c.DrawRoundedRectangle(&rounded(grow(body, -px * 0.5), radius - px * 0.5), &rim, px, None);
+            // A hairline outside keeps it apart from a white page.
+            let edge = plain(0, if p.dark { 0.35 } else { 0.10 })?;
+            c.DrawRoundedRectangle(&rounded(grow(body, 0.5), radius + 0.5), &edge, 1.0, None);
+        }
+        Ok(())
+    }
+
+    pub fn paint(
         &self,
         width: f32,
         height: f32,
@@ -271,13 +403,22 @@ impl Renderer {
     // ---- The dock itself ---------------------------------------------------
 
     pub fn set_frame(&mut self, height: f32, scale: f32, p: &Palette) -> Result<()> {
-        let radius = height * 0.33;
+        let radius = height * if p.look == Background::Liquid { 0.40 } else { 0.33 };
         let margin = (22.0 * scale).round();
         let edge = margin + radius.ceil() + 2.0;
         let (w, h) = (edge * 2.0 + 4.0, height + margin * 2.0);
         let px = scale.max(1.0).floor();
+        self.radius = radius;
+        self.scale = scale;
+        let liquid = p.look == Background::Liquid;
+        if let Some(l) = &self.lens {
+            l.pane.visual.SetIsVisible(liquid)?;
+        }
         let brush = self.paint(w, h, |c| unsafe {
             let body = rect(margin, margin, w - margin * 2.0, height);
+            if p.look == Background::None {
+                return Ok(());
+            }
             for i in 0..12 {
                 let t = i as f32 / 12.0;
                 let mut r = grow(body, margin * 0.8 * (1.0 - t));
@@ -287,6 +428,9 @@ impl Renderer {
                 c.FillRoundedRectangle(&rounded(r, radius + margin * 0.8 * (1.0 - t)), &b);
             }
             // Punch the shadow out from under the glass, then tint it.
+            if liquid {
+                return self.draw_glass(c, body, radius, scale, p, if p.dark { 0.26 } else { 0.14 });
+            }
             let (shade, alpha) = p.tint();
             let tint = rgba(shade[0], shade[1], shade[2], alpha);
             c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
@@ -307,21 +451,31 @@ impl Renderer {
         self.frame_margin = margin;
 
         self.outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-        if p.blur {
+        if p.blur && p.look == Background::Frosted {
             self.backdrop.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
         } else {
             self.backdrop.SetBrush(None::<&CompositionBrush>)?;
         }
 
-        let d = (4.0 * scale).round();
+        let d = (if p.look == Background::Frosted { 4.0 } else { 5.0 } * scale).round();
         let ink = if p.dark { rgba(255, 255, 255, 0.85) } else { rgba(20, 20, 24, 0.75) };
         self.dot_brush = Some(self.paint(d, d, |c| unsafe {
-            let b = c.CreateSolidColorBrush(&ink, None)?;
             let center = Vector2 { X: d / 2.0, Y: d / 2.0 };
+            let mut ink = ink;
+            if p.look != Background::Frosted {
+                // There is no telling what is behind it: white, in a dark ring.
+                let ring = c.CreateSolidColorBrush(&rgba(0, 0, 0, 0.45), None)?;
+                c.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: d / 2.0, radiusY: d / 2.0 }, &ring);
+                ink = rgba(255, 255, 255, 0.95);
+            }
+            let b = c.CreateSolidColorBrush(&ink, None)?;
+            let d = if p.look != Background::Frosted { d - 1.5 * scale } else { d };
             c.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: d / 2.0, radiusY: d / 2.0 }, &b);
             Ok(())
         })?);
-        self.line.SetColor(if p.dark {
+        self.line.SetColor(if p.look == Background::None {
+            windows::UI::Color { A: 0, R: 0, G: 0, B: 0 }
+        } else if p.dark {
             windows::UI::Color { A: 70, R: 255, G: 255, B: 255 }
         } else {
             windows::UI::Color { A: 60, R: 0, G: 0, B: 0 }
@@ -334,6 +488,12 @@ impl Renderer {
         self.backdrop.SetOffset(at(0.0))?;
         self.backdrop.SetSize(Vector2 { X: w, Y: b.height })?;
         self.outline.SetSize(Vector2 { X: w, Y: b.height })?;
+        if let Some(l) = &self.lens {
+            let on_screen = (self.canvas.get().0 + x, self.canvas.get().1 + b.top + b.slide);
+            l.pane.place(&l.backdrop, (x, b.top), on_screen, (w, b.height), self.radius, self.scale)?;
+            let (lx, ly, strength) = b.light;
+            l.pane.shine(lx - x, ly - b.top, b.height * 3.4, strength)?;
+        }
         let m = self.frame_margin;
         self.frame.SetOffset(at(m))?;
         self.frame.SetSize(Vector2 { X: w + m * 2.0, Y: b.height + m * 2.0 })
@@ -429,7 +589,7 @@ impl Renderer {
         s.visual.SetOffset(Vector3 { X: x.round(), Y: top.round(), Z: 0.0 })
     }
 
-    fn bitmap(&self, c: &ID2D1DeviceContext, img: &Image) -> Result<ID2D1Bitmap1> {
+    pub fn bitmap(&self, c: &ID2D1DeviceContext, img: &Image) -> Result<ID2D1Bitmap1> {
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -464,6 +624,37 @@ impl Renderer {
             let text: Vec<u16> = HSTRING::from(s).to_vec();
             self.dwrite.CreateTextLayout(&text, &format, max, 1000.0)
         }
+    }
+
+    pub fn width(&self, s: &str, size: f32, weight: i32) -> Result<f32> {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { self.text(s, size, weight, 10000.0)?.GetMetrics(&mut m)? };
+        Ok(m.width.ceil())
+    }
+
+    /// One of Windows' own symbols, in the middle of `r`.
+    pub fn glyph(&self, c: &ID2D1DeviceContext, s: &str, size: f32, r: D2D_RECT_F, ink: D2D1_COLOR_F, win11: bool) -> Result<()> {
+        unsafe {
+            let format = self.dwrite.CreateTextFormat(
+                if win11 { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") },
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let text: Vec<u16> = s.encode_utf16().collect();
+            let layout = self.dwrite.CreateTextLayout(&text, &format, r.right - r.left, r.bottom - r.top)?;
+            let rt: ID2D1RenderTarget = c.cast()?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = c.CreateSolidColorBrush(&ink, None)?;
+            rt.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        Ok(())
     }
 
     fn centred(&self, c: &ID2D1DeviceContext, s: &str, size: f32, weight: i32, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
@@ -535,15 +726,24 @@ impl Renderer {
 
     pub fn panel(&self, hwnd: HWND) -> Result<Panel> {
         let c = &self.compositor;
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)? };
+        let target = target(c, hwnd)?;
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let (back, face) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         let outline = c.CreateRoundedRectangleGeometry()?;
         back.SetClip(&c.CreateGeometricClipWithGeometry(&outline)?)?;
         root.Children()?.InsertAtTop(&back)?;
+        let pane = self.lens.as_ref().map(|l| Pane::new(&l.backdrop)).transpose()?;
+        if let Some(p) = &pane {
+            root.Children()?.InsertAtTop(&p.visual)?;
+        }
         root.Children()?.InsertAtTop(&face)?;
-        Ok(Panel { root, back, outline, face, _target: target })
+        Ok(Panel { root, back, outline, face, pane, place: Default::default(), _target: target })
+    }
+
+    /// Its glass has to know where on the screen it is.
+    pub fn put_panel(&self, p: &Panel, at: &RECT) {
+        p.place.set((at.left as f32, at.top as f32));
     }
 
     /// `w` by `h` with the margin; `draw` gets the inks for text and for detail.
@@ -556,7 +756,9 @@ impl Renderer {
         draw: impl FnOnce(&ID2D1DeviceContext, D2D1_COLOR_F, D2D1_COLOR_F) -> Result<()>,
     ) -> Result<()> {
         let m = PANEL_MARGIN * scale;
-        let (radius, body) = (14.0 * scale, rect(m, m, w - m * 2.0, h - m * 2.0));
+        let liquid = look.look == Background::Liquid;
+        let radius = if liquid { 20.0 } else { 14.0 } * scale;
+        let body = rect(m, m, w - m * 2.0, h - m * 2.0);
         let face = self.paint(w, h, |c| unsafe {
             for i in 0..8 {
                 let t = i as f32 / 8.0;
@@ -566,21 +768,31 @@ impl Renderer {
                 let b = c.CreateSolidColorBrush(&rgba(0, 0, 0, 0.008 + 0.014 * t), None)?;
                 c.FillRoundedRectangle(&rounded(r, radius + m * 0.8 * (1.0 - t)), &b);
             }
+            if liquid {
+                self.draw_glass(c, body, radius, scale, look, if look.dark { 0.62 } else { 0.58 })?;
+            }
             let (shade, alpha) = look.tint();
             // Text has to be readable over anything, so less shows through.
             let tint = rgba(shade[0], shade[1], shade[2], alpha.max(0.62));
-            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-            c.FillRoundedRectangle(&rounded(body, radius), &c.CreateSolidColorBrush(&tint, None)?);
-            c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-            let px = scale.max(1.0).floor();
-            let rim = c.CreateSolidColorBrush(&rgba(255, 255, 255, if look.dark { 0.18 } else { 0.55 }), None)?;
-            c.DrawRoundedRectangle(&rounded(grow(body, -px * 0.5), radius - px * 0.5), &rim, px, None);
+            if !liquid {
+                c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                c.FillRoundedRectangle(&rounded(body, radius), &c.CreateSolidColorBrush(&tint, None)?);
+                c.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                let px = scale.max(1.0).floor();
+                let rim = c.CreateSolidColorBrush(&rgba(255, 255, 255, if look.dark { 0.18 } else { 0.55 }), None)?;
+                c.DrawRoundedRectangle(&rounded(grow(body, -px * 0.5), radius - px * 0.5), &rim, px, None);
+            }
             let level = if look.dark { 255 } else { 0 };
             draw(c, rgba(level, level, level, 0.88), rgba(level, level, level, if look.dark { 0.14 } else { 0.08 }))
         })?;
         p.face.SetBrush(&face)?;
         p.face.SetSize(Vector2 { X: w.ceil(), Y: h.ceil() })?;
-        if look.blur {
+        if let (Some(l), Some(pane)) = (&self.lens, &p.pane) {
+            let (x, y) = p.place.get();
+            pane.visual.SetIsVisible(liquid)?;
+            pane.place(&l.backdrop, (m, m), (x + m, y + m), (body.right - body.left, body.bottom - body.top), radius, scale)?;
+        }
+        if look.blur && !liquid {
             p.back.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
         } else {
             p.back.SetBrush(None::<&CompositionBrush>)?;
@@ -670,7 +882,7 @@ impl Renderer {
 
     /// One line of text, cut short with dots. `side`: 0 for left, 1 for right.
     #[allow(clippy::too_many_arguments)]
-    fn line(
+    pub fn line(
         &self,
         c: &ID2D1DeviceContext,
         s: &str,

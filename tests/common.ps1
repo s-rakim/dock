@@ -23,6 +23,12 @@ public static class U {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int n);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string c, string n);
+  // Visible, and not just as far as it knows. There may be several.
+  public static IntPtr Showing(string c) { IntPtr h = IntPtr.Zero; int v; while ((h = FindWindowEx(IntPtr.Zero, h, c, null)) != IntPtr.Zero) if (IsWindowVisible(h) && DwmGetWindowAttribute(h, 14, out v, 4) == 0 && v == 0) return h; return h; }
+  public static bool Move(IntPtr h, int x, int y) { return SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x15); }
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll")] public static extern bool FlashWindow(IntPtr h, bool b);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -88,6 +94,8 @@ function Report { Run $Exe '--report'; Get-Content "$env:APPDATA\Dock\report.txt
 $installed = "$env:LOCALAPPDATA\Programs\Dock\Dock.exe"
 # Always a list: a lone result has no count. And not Docker.
 function Docks { ,@(Get-CimInstance Win32_Process -Filter "Name = 'Dock.exe' or Name like 'Dock.old%'" | ? CommandLine -notmatch '--guard|--settings') }
+# Another one than before is up. A dock that crashed takes its time to go.
+function Replaced($before) { $d = Docks; $d.Count -eq 1 -and $d[0].ProcessId -ne $before -and (Alive) }
 function Alive { -not (Tray) -and ((Bar).R - (Bar).L) -gt 200 -and (Docks).Count -eq 1 }
 # Has the settings window's browser take orders, `Attach` finds its page, and
 # `Js` runs JavaScript there and gives back what it returns.

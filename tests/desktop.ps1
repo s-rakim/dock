@@ -56,6 +56,8 @@ Get-Process notepad | Stop-Process; Start-Sleep 1
 $x = Icon 1
 Glide ($W / 2) 200 $x $y; Down; Glide $x $y $x ($H - 330); Start-Sleep -m 300; Shot 'dragged-out'; Up; Start-Sleep -m 700
 Check 'dragging it off removes it' ((Pins) -eq $pins)
+# Opened again before its icon has left, it would keep its place.
+Wait { (Report) -match 'icon gone: .*Notepad' } 5000 | Out-Null; Start-Sleep 1
 
 'Previews'
 Start-Process notepad; Wait { [U]::Class([U]::GetForegroundWindow()) -eq 'Notepad' } 20000 | Out-Null

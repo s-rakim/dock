@@ -181,15 +181,17 @@ pub fn guard(pid: u32, crashes: u32) {
     }
 }
 
-/// The strip along the bottom that maximised windows keep clear of.
+/// A strip along the bottom or the top that maximised windows keep clear of.
 pub struct Reserve {
     host: HWND,
+    top: bool,
     active: Option<RECT>,
 }
 
 impl Reserve {
-    pub fn new(host: HWND) -> Self {
-        Reserve { host, active: None }
+    /// Windows wants a window for each strip.
+    pub fn new(host: HWND, top: bool) -> Self {
+        Reserve { host, top, active: None }
     }
 
     fn data(&self) -> APPBARDATA {
@@ -197,13 +199,17 @@ impl Reserve {
             cbSize: size_of::<APPBARDATA>() as u32,
             hWnd: self.host,
             uCallbackMessage: crate::dock::MSG_APPBAR,
-            uEdge: ABE_BOTTOM,
+            uEdge: if self.top { ABE_TOP } else { ABE_BOTTOM },
             ..Default::default()
         }
     }
 
     pub fn set(&mut self, monitor: RECT, height: i32) {
-        let want = RECT { top: monitor.bottom - height, ..monitor };
+        let want = if self.top {
+            RECT { bottom: monitor.top + height, ..monitor }
+        } else {
+            RECT { top: monitor.bottom - height, ..monitor }
+        };
         if self.active == Some(want) {
             return;
         }
@@ -232,9 +238,10 @@ impl Reserve {
         let asked = unsafe {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as _), Default::default())
         };
-        if asked.is_ok() && work.bottom > want.top {
+        let lost = if self.top { work.top < want.bottom } else { work.bottom > want.top };
+        if asked.is_ok() && lost {
             self.clear();
-            self.set(monitor, monitor.bottom - want.top);
+            self.set(monitor, want.bottom - want.top);
         }
     }
 }

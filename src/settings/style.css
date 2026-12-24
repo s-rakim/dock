@@ -194,3 +194,7 @@ p.note { margin: -6px 4px 16px; }
 .edges [data-edge=topleft], .edges [data-edge=bottomright] { width: 9px; height: 9px; cursor: nwse-resize; }
 .edges [data-edge=topright], .edges [data-edge=bottomleft] { width: 9px; height: 9px; cursor: nesw-resize; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.screen[data-lines] { background: repeating-linear-gradient(100deg, #ff8a5c 0 7px, #ffd36b 7px 14px, #58c4ff 14px 21px, #8d7bff 21px 28px); }
+.mini[data-look="liquid"] { background: rgba(255, 255, 255, .12); box-shadow: inset 0 0 3px rgba(255, 255, 255, .9), inset 1px 1px 1px rgba(255, 255, 255, .95), 0 1px 4px rgba(0, 0, 0, .25); }
+.mini[data-look="frosted"] { background: rgba(255, 255, 255, .5); backdrop-filter: blur(5px); }
+.mini[data-look="none"] { background: none; box-shadow: none; }

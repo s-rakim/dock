@@ -45,6 +45,7 @@ use windows::{
 };
 
 /// Asks `open` for the weather page rather than an icon.
+pub const BAR_PAGE: &str = "page:bar";
 pub const WEATHER_PAGE: &str = "page:weather";
 
 const GENERAL_PAGE: &str = "page:general";

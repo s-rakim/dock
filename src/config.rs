@@ -26,6 +26,7 @@ pub struct Config {
     /// Distance from the edge of the screen.
     pub edge_gap: f32,
     pub theme: Theme,
+    pub background: Background,
 
     pub icon_style: IconStyle,
     /// `#rrggbb` for tinted tiles. Empty follows Windows' accent colour.
@@ -48,6 +49,16 @@ pub struct Config {
     pub bounce: bool,
     /// The dots under running apps.
     pub running_dots: bool,
+
+    /// The bar along the top of the screen, and its height at 100% scaling.
+    pub menu_bar: bool,
+    pub bar_height: f32,
+    pub bar_app: bool,
+    pub bar_hidden: bool,
+    pub bar_status: bool,
+    pub bar_clock: bool,
+    /// The black pill in the middle of it.
+    pub island: bool,
 
     pub launchpad: bool,
     pub control_center: bool,
@@ -84,6 +95,17 @@ pub enum Theme {
     Auto,
     Light,
     Dark,
+}
+
+/// What the icons sit on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Background {
+    /// Clear, and bent at the edges.
+    Liquid,
+    Frosted,
+    /// Nothing at all, only the icons.
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +212,7 @@ impl Default for Config {
             spacing: Spacing::Normal,
             edge_gap: 6.0,
             theme: Theme::Auto,
+            background: Background::Liquid,
             icon_style: IconStyle::Light,
             tint: String::new(),
             tile_scale: 100,
@@ -202,6 +225,13 @@ impl Default for Config {
             auto_update: true,
             bounce: true,
             running_dots: true,
+            menu_bar: true,
+            bar_height: 28.0,
+            bar_app: true,
+            bar_hidden: true,
+            bar_status: true,
+            bar_clock: true,
+            island: true,
             launchpad: true,
             control_center: true,
             calendar: true,
@@ -244,6 +274,7 @@ impl Config {
             let file = p.target.rsplit('\\').next().unwrap_or_default().to_lowercase();
             !matches!(file.as_str(), "dwm.exe" | "applicationframehost.exe")
         });
+        self.bar_height = if self.bar_height.is_finite() { self.bar_height.clamp(22.0, 64.0) } else { 28.0 };
         self.icons.retain(|_, i| *i != Icon::default());
         self
     }

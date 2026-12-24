@@ -1,18 +1,14 @@
-The dock is still there after a restart, and from now on it updates itself. Also fixes icons that changed by themselves, apps that wouldn't open, and pins that went missing.
+A menu bar with everything the taskbar used to show, an island, and liquid glass.
 
-**Download `Dock.exe`** and open it. You don't have to quit the old one: the new one takes over. This is the last time you need to download it by hand. `Dock_ARM64.exe` is only for PCs with an ARM chip, such as Snapdragon laptops.
+If you have 1.2.0, it updates itself. Otherwise **download `Dock.exe`** and open it. `Dock_ARM64.exe` is only for PCs with an ARM chip, such as Snapdragon laptops.
 
 **New**
-- Starts with Windows without being told to. Untick **Open at Login** if you'd rather it didn't
-- Updates itself while you're away from the computer. Look for updates yourself, or switch this off, in the settings under General
-- Starts again by itself after a crash
-- **Show Report** in the settings, under General, for when an icon misbehaves
+- **Menu bar** along the top: hidden apps, tray icons, Wi-Fi, sound, battery, date and time, the app you are in, and a Windows menu with Sleep, Restart and Shut Down. Drag its lower edge to resize it
+- **Island** in the middle of it: what is playing, with cover and buttons, and changes of volume and power
+- **Liquid glass**: the dock and its previews are clear, and bend what is behind them at the edges. Light follows the pointer
+- **Background: None** in the settings, under Dock, leaves only the icons
+- All of it can be switched off in the settings, under Dock and Menu Bar
 
-**Fixed**
-- An app that was slow to start or stuck turned into "Desktop Window Manager", which couldn't be opened
-- Icons flickered when an app changed its window title or showed a splash screen first
-- Apps that had updated themselves since they were pinned said "not found"
-- Pins for Store apps could be missing, and anything pinned to the taskbar later never arrived
-- After signing in, some icons could stay blank
+Liquid glass needs Windows 11 with transparency effects on. Without, or in battery saver, the dock looks as before.
 
 The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**. Tested on Windows 11 and Windows Server 2025; Windows 10 should work but is untested.

@@ -1,17 +1,23 @@
 //! The dock: what is on it, how it moves and what happens when you touch it.
 
 use crate::{
+    bar::{self, Spot},
     apps, note,
     art::{self, Art},
-    config::{self, Config, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
+    config::{self, Background, Config, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
+    flyout,
     ident::{self, Ident},
+    island::{Flash, Island, Now},
     layout::{self, Layout, Metrics, Slot},
+    media,
     net,
     menu::{self, item, tick, Action, Entry},
     pixels::Image,
     render::{self, Bar, Cell, Palette, Panel, Renderer, Sprite, PANEL_MARGIN},
     settings, setup, shell, taskbar,
+    status::{self, Status},
     tiles::{self, Own, Sky},
+    tray,
     update,
     weather::{self, Weather},
     wins::{self, Win},
@@ -53,11 +59,18 @@ const MSG_REPLY: u32 = WM_APP + 3;
 const MSG_REFRESH: u32 = WM_APP + 4;
 const MSG_CONCEAL: u32 = WM_APP + 5;
 const MSG_BIN: u32 = WM_APP + 6;
+const MSG_MOVED: u32 = WM_APP + 11;
+/// For the tests, whose machines have neither speakers nor a battery.
+const MSG_PRETEND: u32 = WM_APP + 12;
+/// Windows are on the move, and `MSG_MOVED` is on its way.
+static MOVED: AtomicBool = AtomicBool::new(false);
 
 pub const HOST_CLASS: PCWSTR = w!("DockHost");
 const INPUT_CLASS: PCWSTR = w!("DockInput");
 const CANVAS_CLASS: PCWSTR = w!("DockCanvas");
 const PANEL_CLASS: PCWSTR = w!("DockPanel");
+const BAR_CLASS: PCWSTR = w!("DockBar");
+const ISLAND_CLASS: PCWSTR = w!("DockIsland");
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_SECOND: usize = 2;
@@ -144,6 +157,9 @@ struct Item {
 }
 
 enum Reply {
+    Status(Status),
+    Media(media::News),
+    Tray(Vec<tray::Icon>),
     /// A new version is ready to be put in place.
     Update(PathBuf),
     /// A pin that turned out to live somewhere else now.
@@ -231,6 +247,8 @@ pub struct Dock {
     reserve_later: bool,
     /// Whether the blur really shows. Unknown until the dock is on screen.
     glass: Option<bool>,
+    /// Whether liquid glass has been given its chance.
+    lens_tried: bool,
     canvas_height: f32,
     layout: Layout,
 
@@ -238,6 +256,8 @@ pub struct Dock {
     hover: bool,
     left_at: Option<Instant>,
     amount: f32,
+    /// How much the glass lights up under the pointer.
+    shine: f32,
     slide: f32,
     label: Option<(u32, String, f32, f32)>,
     press: Option<Press>,
@@ -256,8 +276,27 @@ pub struct Dock {
     /// An icon that was clicked: no previews for it until the cursor has left.
     clicked: Option<u32>,
     away_since: Option<Instant>,
+    /// Where the pointer was, and when it last went up.
+    rise: (i32, Instant),
     /// Where the icons swell. Stays put while the cursor is in a panel.
     aim: f32,
+
+    bar: bar::Bar,
+    bar_reserve: taskbar::Reserve,
+    bar_over: Option<Spot>,
+    /// While its lower edge is being dragged: where it was taken hold of.
+    bar_grip: Option<f32>,
+    /// What to write in, to be seen on this wallpaper.
+    bar_white: bool,
+    /// The app in front, or that was before the dock itself was used.
+    front: Option<(u32, String)>,
+    status: Option<Status>,
+    status_watch: Option<status::Watch>,
+    island: Island,
+    player: Option<media::Player>,
+    /// The tray icons that aren't hidden.
+    tray: Vec<tray::Icon>,
+    tray_watch: Option<tray::Tray>,
 
     weather: Option<(Place, Weather, Instant)>,
     weather_asked: Option<(Place, Instant)>,
@@ -265,6 +304,8 @@ pub struct Dock {
 
     input_rect: RECT,
     last: Instant,
+    /// How many frames in a row there were, and how long they took. For the report.
+    pace: (u32, f32),
     dirty: bool,
     seconds: u32,
     today: (u16, u16),
@@ -397,11 +438,24 @@ fn shift_held() -> bool {
 }
 
 impl Dock {
-    fn new(host: HWND, input: HWND, canvas: HWND, pane: HWND, cfg: Config) -> Result<Self> {
+    fn new([host, input, canvas, pane, bar, island]: [HWND; 6], cfg: Config, lens: bool) -> Result<Self> {
         let (tx, rx) = channel();
-        let gfx = Renderer::new(canvas)?;
+        let gfx = Renderer::new(canvas, lens)?;
+        let lens_tried = cfg.background == Background::Liquid;
         Ok(Dock {
             panel: gfx.panel(pane)?,
+            bar: bar::Bar::new(&gfx, bar)?,
+            bar_reserve: taskbar::Reserve::new(bar, true),
+            bar_over: None,
+            bar_grip: None,
+            bar_white: true,
+            front: None,
+            status: None,
+            status_watch: None,
+            island: Island::new(&gfx, island)?,
+            player: None,
+            tray: vec![],
+            tray_watch: None,
             pane,
             input,
             canvas,
@@ -410,11 +464,12 @@ impl Dock {
             cfg_seen: config_time(),
             items: vec![],
             next_id: 1,
-            reserve: taskbar::Reserve::new(host),
+            reserve: taskbar::Reserve::new(host, false),
             monitor: RECT::default(),
             scale: 1.0,
             size: 0.0,
-            palette: Palette { dark: false, blur: false },
+            palette: Palette { dark: false, blur: false, look: Background::Frosted },
+            lens_tried,
             accent: [0; 3],
             reserve_later: false,
             glass: None,
@@ -424,6 +479,7 @@ impl Dock {
             hover: false,
             left_at: None,
             amount: 0.0,
+            shine: 0.0,
             slide: 1.0,
             label: None,
             press: None,
@@ -436,12 +492,14 @@ impl Dock {
             resting: None,
             clicked: None,
             away_since: None,
+            rise: (0, Instant::now()),
             aim: 0.0,
             weather: None,
             weather_asked: None,
             update: None,
             input_rect: RECT::default(),
             last: Instant::now(),
+            pace: (0, 0.0),
             dirty: true,
             seconds: 0,
             today: (0, 0),
@@ -568,6 +626,11 @@ impl Dock {
     }
 
     /// Takes on changed settings, touching only what they affect.
+    /// Whether it matters where other windows are.
+    fn minds_moves(&self) -> bool {
+        self.cfg.hiding == Hiding::Smart || self.palette.look == Background::Liquid
+    }
+
     fn apply(&mut self, new: Config) -> Result<()> {
         self.close_panel();
         let old = std::mem::replace(&mut self.cfg, new);
@@ -585,7 +648,14 @@ impl Dock {
         }
         self.sync_pictures()?;
         self.ask_weather();
-        watch_moves(self.cfg.hiding == Hiding::Smart);
+        watch_moves(self.minds_moves());
+        if self.cfg.background == Background::Liquid && !self.gfx.has_lens() && !self.lens_tried {
+            // It takes another kind of compositor, which is chosen at the start.
+            self.lens_tried = true;
+            if crate::glass::works() {
+                setup::restart();
+            }
+        }
         self.reserve_later = true;
         unsafe { SetTimer(Some(wins::hwnd(HOST.load(Relaxed))), TIMER_RESERVE, 400, None) };
         self.relayout()?;
@@ -724,6 +794,20 @@ impl Dock {
                     it.art = Some(image.map_or(Art::Own(Own::Grid), Art::App));
                     self.paint(&[id])?;
                 }
+                Reply::Status(now) => self.show_status(now)?,
+                Reply::Tray(icons) => {
+                    note!("tray icons: {}", icons.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | "));
+                    self.tray = icons;
+                    self.bar.shown = None;
+                    self.sync_bar()?;
+                }
+                Reply::Media(news) => {
+                    self.dirty = true;
+                    match news {
+                        media::News::Track(t) => self.island.set_track(t),
+                        media::News::Cover(c) => self.island.set_cover(c),
+                    }
+                }
                 Reply::Update(new) => self.update = Some(new),
                 Reply::Moved { id, pin, ident } => {
                     if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
@@ -757,6 +841,9 @@ impl Dock {
                 }
             }
         }
+        // One of them may have been the name of the app in front.
+        self.look_at_front();
+        self.sync_bar()?;
         self.dirty = true;
         Ok(())
     }
@@ -831,6 +918,9 @@ impl Dock {
             unsafe { SetTimer(Some(wins::hwnd(HOST.load(Relaxed))), TIMER_GRACE, GRACE.as_millis() as u32 + 30, None) };
         }
         self.fullscreen = wins::foreground_is_fullscreen(self.monitor);
+        self.look_at_front();
+        self.sync_bar()?;
+        self.follow();
         self.follow_windows()?;
         self.sync_pictures()?;
         self.fit()
@@ -925,7 +1015,12 @@ impl Dock {
             Theme::Auto => system_is_dark(),
             t => t == Theme::Dark,
         };
-        self.palette = Palette { dark, blur: self.glass != Some(false) && render::can_blur() };
+        let blur = self.glass != Some(false) && render::can_blur();
+        let look = match self.cfg.background {
+            Background::Liquid if !(self.gfx.has_lens() && render::can_blur()) => Background::Frosted,
+            b => b,
+        };
+        self.palette = Palette { dark, blur, look };
         self.accent = render::accent();
         menu::follow_theme(dark);
         self.size = 0.0;
@@ -952,7 +1047,7 @@ impl Dock {
         self.paint(&all)?;
         self.set_canvas();
         self.update_reserve();
-        Ok(())
+        self.sync_bar()
     }
 
     /// The canvas covers the screen, so an icon can be dragged anywhere. Empty
@@ -963,6 +1058,288 @@ impl Dock {
         self.canvas_height = h as f32;
         unsafe {
             let _ = SetWindowPos(self.canvas, Some(HWND_TOPMOST), m.left, m.top, w, h, SWP_NOACTIVATE);
+        }
+        self.gfx.set_canvas((m.left as f32, m.top as f32));
+        self.follow();
+    }
+
+    /// The glass shows what is behind it. Windows move, so look again.
+    fn follow(&mut self) {
+        self.follow_at(self.open.as_ref().map(|o| o.area));
+    }
+
+    /// `panel`: where one is, or is about to be.
+    fn follow_at(&mut self, panel: Option<RECT>) {
+        if self.palette.look != Background::Liquid || self.gone {
+            return;
+        }
+        let [left, top, right, bottom] = self.resting_place();
+        let swell = if self.cfg.magnify { (self.zoomed() - self.size) * 4.0 } else { 0.0 } as i32;
+        let mut places = vec![RECT { left: left - swell, top, right: right + swell, bottom }];
+        places.extend(panel);
+        // As small as can be, with room for the blur to reach out.
+        let (m, room) = (self.monitor, (16.0 * self.scale) as i32);
+        let mut area = places[0];
+        for p in &places {
+            area = RECT {
+                left: area.left.min(p.left),
+                top: area.top.min(p.top),
+                right: area.right.max(p.right),
+                bottom: m.bottom,
+            };
+        }
+        let area = RECT {
+            left: (area.left - room).max(m.left),
+            top: (area.top - room).max(m.top),
+            right: (area.right + room).min(m.right),
+            bottom: m.bottom,
+        };
+        if self.gfx.set_area(area, self.scale).unwrap_or(false) {
+            // Everything made of glass has to be placed anew, and all in one go:
+            // the next frame does that, and shows it.
+            self.dirty = true;
+        }
+        let _ = self.gfx.follow(&places);
+    }
+
+    // ---- The menu bar ----------------------------------------------------------
+
+    fn has_island(&self) -> bool {
+        self.cfg.menu_bar && self.cfg.island && !self.fullscreen
+    }
+
+    /// Brings the bar along the top up to date. Cheap when nothing is new.
+    fn sync_bar(&mut self) -> Result<()> {
+        let show = |h: HWND, on: bool| unsafe {
+            if IsWindowVisible(h).as_bool() != on {
+                let _ = ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        };
+        self.watch_things();
+        let on = self.cfg.menu_bar && !self.fullscreen;
+        if !self.cfg.menu_bar {
+            self.bar_reserve.clear();
+        }
+        if !on {
+            show(self.bar.hwnd, false);
+            show(self.island.hwnd, false);
+            return Ok(());
+        }
+        let (m, s) = (self.monitor, self.scale);
+        let height = (self.cfg.bar_height * s).round();
+        let k = self.cfg.bar_height / bar::HEIGHT * s;
+        let width = (m.right - m.left) as f32;
+        let new = self.bar.shown.as_ref().is_none_or(|l| (l.width, l.height) != (width, height));
+        if new {
+            unsafe {
+                let at = (m.left, m.top, width as i32, height as i32);
+                let _ = SetWindowPos(self.bar.hwnd, Some(HWND_TOPMOST), at.0, at.1, at.2, at.3, SWP_NOACTIVATE);
+            }
+        }
+        if self.bar_grip.is_none() && !self.reserve_later {
+            self.bar_reserve.set(m, height as i32);
+        }
+        let c = &self.cfg;
+        let look = bar::Look {
+            width,
+            height,
+            k,
+            white: self.bar_white,
+            win11: is_windows_11(),
+            app: self.front.as_ref().filter(|_| c.bar_app).map(|f| f.1.clone()).unwrap_or_default(),
+            clock: if c.bar_clock { format!("{}   {}", local_date(w!("ddd d MMM")), local_time()) } else { String::new() },
+            hidden: c.bar_hidden,
+            tray: self.tray.iter().filter(|_| c.bar_hidden).map(|t| t.id).collect(),
+            status: self.status.clone().filter(|_| c.bar_status),
+            over: self.bar_over,
+        };
+        self.bar.draw(&self.gfx, look, &self.tray)?;
+        show(self.bar.hwnd, true);
+
+        let gap = (3.0 * k).round();
+        self.island.put(m.left + (width / 2.0) as i32, m.top + gap as i32, height - gap * 2.0, k, s);
+        self.island.tell(Now {
+            time: local_time(),
+            day: capital(&local_date(w!("dddd d MMMM"))),
+            battery: self.status.as_ref().and_then(|s| s.battery),
+            win11: is_windows_11(),
+        });
+        show(self.island.hwnd, self.cfg.island);
+        self.dirty |= self.cfg.island;
+        Ok(())
+    }
+
+    /// Has the network, the speakers and the players report to the bar, once it is
+    /// there to show them.
+    fn watch_things(&mut self) {
+        if self.cfg.menu_bar && self.status_watch.is_none() {
+            let tx = self.tx.clone();
+            self.status_watch = Some(status::watch(move |s| {
+                let _ = tx.send(Reply::Status(s));
+                post(MSG_REPLY);
+            }));
+        }
+        if self.cfg.menu_bar && self.cfg.bar_hidden && self.tray_watch.is_none() {
+            let tx = self.tx.clone();
+            self.tray_watch = Some(tray::watch(move |icons| {
+                let _ = tx.send(Reply::Tray(icons));
+                post(MSG_REPLY);
+            }));
+        }
+        if self.cfg.menu_bar && self.cfg.island && self.player.is_none() {
+            let tx = self.tx.clone();
+            self.player = Some(media::watch(move |n| {
+                let _ = tx.send(Reply::Media(n));
+                post(MSG_REPLY);
+            }));
+        }
+    }
+
+    fn show_status(&mut self, now: Status) -> Result<()> {
+        if let Some(old) = &self.status {
+            if let (Some(a), Some(b)) = (old.volume, now.volume) {
+                if a != b {
+                    self.island.flash(Flash::Volume(b));
+                }
+            }
+            if let (Some(a), Some(b)) = (old.battery, now.battery) {
+                let low = |at: u8| !b.plugged && a.percent > at && b.percent <= at;
+                if a.plugged != b.plugged || low(20) || low(10) {
+                    self.island.flash(Flash::Power(b));
+                }
+            }
+        }
+        self.status = Some(now);
+        self.sync_bar()
+    }
+
+    /// Whether to write in white or in black. There is nothing but shade in the
+    /// bar's topmost row, so that is where to look.
+    fn check_wallpaper(&mut self) -> Result<()> {
+        if !self.cfg.menu_bar || self.fullscreen {
+            return Ok(());
+        }
+        let m = self.monitor;
+        let Some(row) = shell::screen_row(m.left, m.top, m.right - m.left) else { return Ok(()) };
+        let light = |p: &[u8]| p[2] as f32 * 0.3 + p[1] as f32 * 0.59 + p[0] as f32 * 0.11;
+        let sum: f32 = row.data.chunks_exact(4).map(light).sum();
+        let mean = bar::unshaded(sum / row.width.max(1) as f32, self.bar_white);
+        // Not back and forth over a wallpaper that is right in between.
+        let white = mean < if self.bar_white { 178.0 } else { 162.0 };
+        if white != self.bar_white {
+            self.bar_white = white;
+            self.sync_bar()?;
+        }
+        Ok(())
+    }
+
+    /// Which app is in front. The dock and its menus don't count.
+    fn look_at_front(&mut self) {
+        let h = wins::foreground().0 as isize;
+        let found = self.items.iter().find(|i| i.wins.iter().any(|w| w.hwnd == h));
+        if let Some(it) = found {
+            let name = self.cfg.icons.get(&it.key()).filter(|i| !i.name.is_empty()).map_or(&it.name, |i| &i.name);
+            self.front = Some((it.id, name.clone()));
+        } else if matches!(wins::class(wins::foreground()).as_str(), "Progman" | "WorkerW") {
+            self.front = Some((0, "Desktop".into()));
+        } else if self.front.as_ref().is_some_and(|f| f.0 != 0 && !self.items.iter().any(|i| i.id == f.0 && !i.wins.is_empty())) {
+            self.front = Some((0, "Desktop".into()));
+        }
+    }
+
+    fn bar_move(&mut self, x: f32, y: f32) -> Result<()> {
+        if let Some(grip) = self.bar_grip {
+            let height = ((y + grip) / self.scale).round().clamp(bar::SMALLEST, bar::LARGEST);
+            if height != self.cfg.bar_height {
+                self.cfg.bar_height = height;
+                return self.sync_bar();
+            }
+            return Ok(());
+        }
+        let over = if self.on_grip(y) { None } else { self.bar.at(x) };
+        if over != self.bar_over {
+            self.bar_over = over;
+            return self.sync_bar();
+        }
+        Ok(())
+    }
+
+    fn on_grip(&self, y: f32) -> bool {
+        y >= (self.cfg.bar_height - bar::GRIP) * self.scale
+    }
+
+    fn bar_release(&mut self) -> Result<()> {
+        if self.bar_grip.take().is_some() {
+            let height = self.cfg.bar_height;
+            self.change(|c| c.bar_height = height);
+        }
+        self.sync_bar()
+    }
+
+    /// Under something on the bar.
+    fn below(&self, spot: Spot) -> POINT {
+        let (l, r) = self.bar.span(spot).unwrap_or_default();
+        let gap = 6.0 * self.scale;
+        let y = self.monitor.top + (self.cfg.bar_height * self.scale + gap) as i32;
+        POINT { x: self.monitor.left + ((l + r) / 2.0) as i32, y }
+    }
+
+    fn bar_click(&mut self, spot: Spot) {
+        let at = self.below(spot);
+        match spot {
+            Spot::Hidden => flyout::hidden_apps(at, self.monitor),
+            _ if flyout::close_hidden() => {}
+            Spot::Tray(i) => self.press_tray(i, false),
+            Spot::Battery | Spot::Network | Spot::Volume => flyout::quick_settings(at, self.monitor),
+            Spot::Clock => flyout::notifications(at, self.monitor, is_windows_11()),
+            // These are menus.
+            Spot::Start | Spot::App => {}
+        }
+    }
+
+    fn press_tray(&self, i: usize, menu: bool) {
+        if let (Some(t), Some(icon)) = (&self.tray_watch, self.tray.get(i)) {
+            t.press(icon.id, menu);
+        }
+    }
+
+    /// The menu behind the Windows logo, or the one of the app in front.
+    fn bar_menu(&self, spot: Option<Spot>) -> Option<(Option<u32>, i32, i32, Vec<Entry>)> {
+        let place = |s| {
+            let left = self.bar.span(s).unwrap_or_default().0;
+            (self.monitor.left + left as i32, self.monitor.top + (self.cfg.bar_height * self.scale) as i32)
+        };
+        match spot {
+            Some(Spot::Start) => {
+                let (x, y) = place(Spot::Start);
+                let list = vec![
+                    item("About This PC", Action::About),
+                    Entry::Line,
+                    item("System Settings…", Action::System),
+                    item("Microsoft Store…", Action::Store),
+                    item("Task Manager…", Action::TaskManager),
+                    Entry::Line,
+                    item("Dock Settings…", Action::Settings),
+                    Entry::Line,
+                    item("Sleep", Action::Sleep),
+                    item("Restart…", Action::Restart),
+                    item("Shut Down…", Action::ShutDown),
+                    Entry::Line,
+                    item("Lock Screen", Action::Lock),
+                    item("Sign Out…", Action::SignOut),
+                ];
+                Some((None, x, y, list))
+            }
+            Some(Spot::App) => {
+                let id = self.front.as_ref()?.0;
+                let i = self.items.iter().position(|i| i.id == id)?;
+                let (x, y) = place(Spot::App);
+                Some((Some(id), x, y, self.app_entries(i)))
+            }
+            _ => {
+                let y = place(Spot::Start).1;
+                Some((None, self.cursor.x, y, vec![item("Menu Bar Settings…", Action::BarSettings)]))
+            }
         }
     }
 
@@ -1020,7 +1397,11 @@ impl Dock {
 
     fn frame(&mut self) -> Result<()> {
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.05);
+        let gap = (now - self.last).as_secs_f32();
+        if gap < 0.25 {
+            self.pace = (self.pace.0 + 1, self.pace.1 + gap);
+        }
+        let dt = gap.min(0.05);
         self.last = now;
         let mut moving = false;
 
@@ -1043,6 +1424,7 @@ impl Dock {
 
         let magnify = self.hover && self.cfg.magnify && !dragging;
         moving |= approach(&mut self.amount, magnify as u8 as f32, 16.0, dt);
+        moving |= approach(&mut self.shine, self.hover as u8 as f32, 9.0, dt);
 
         let mut hide = away;
         let tuck = match self.cfg.hiding {
@@ -1082,13 +1464,15 @@ impl Dock {
         let (mid, s) = (self.middle(), self.scale);
         let bar_top = self.canvas_height - self.cfg.edge_gap * s - self.bar_height();
         let floor = self.canvas_height - (self.cfg.edge_gap + PAD_BOTTOM) * s;
+        let drop = self.canvas_height - bar_top + 24.0 * s;
         self.gfx.place_bar(&Bar {
             left: mid + self.layout.left,
             width: self.layout.right - self.layout.left,
             top: bar_top,
             height: self.bar_height(),
+            slide: self.slide * drop,
+            light: (mid + self.cursor_x(), self.canvas_height - self.cursor_up(), self.shine),
         })?;
-        let drop = self.canvas_height - bar_top + 24.0 * s;
         self.gfx.slide(self.slide * drop)?;
 
         let (hand_x, hand_y) = (mid + self.cursor_x(), self.canvas_height - self.cursor_up());
@@ -1126,6 +1510,13 @@ impl Dock {
             self.gfx.place_dot(&it.sprite, lit, mid + p.center, self.canvas_height - (self.cfg.edge_gap + PAD_BOTTOM * 0.48) * s, s)?;
         }
 
+        if self.has_island() {
+            let h = self.island.hwnd;
+            moving |= self.island.frame(&self.gfx, dt, |r| unsafe {
+                let how = SWP_NOACTIVATE;
+                let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, how);
+            })?;
+        }
         moving |= self.mind_panel(now, away || dragging || self.menu_open)?;
         self.place_label(mid, floor, dragging)?;
         self.place_input();
@@ -1141,6 +1532,7 @@ impl Dock {
             }
         }
         self.dirty = moving;
+        self.gfx.commit();
         Ok(())
     }
 
@@ -1198,6 +1590,12 @@ impl Dock {
             return Ok(false);
         }
         let inside = self.in_panel();
+        // On its way up to the panel the pointer may well cross other icons.
+        if self.cursor.y < self.rise.0 {
+            self.rise.1 = now;
+        }
+        self.rise.0 = self.cursor.y;
+        let rising = self.open.is_some() && !inside && (now - self.rise.1).as_secs_f32() < 0.2;
         let on = (self.hover && !inside && self.slide < 0.3 && self.press.is_none()).then(|| self.under_cursor()).flatten();
         let id = on.map(|i| self.items[i].id);
         if self.resting.map(|r| r.0) != id {
@@ -1222,7 +1620,7 @@ impl Dock {
             }
             // Once one is open, moving along the dock switches at once.
             let patience = if opened.is_some() { 0.08 } else { 0.4 };
-            if (now - since).as_secs_f32() < patience {
+            if rising || (now - since).as_secs_f32() < patience {
                 return Ok(true);
             }
             self.away_since = None;
@@ -1237,7 +1635,7 @@ impl Dock {
             return Ok(false);
         }
         let since = *self.away_since.get_or_insert(now);
-        if (now - since).as_secs_f32() > 0.25 {
+        if !rising && (now - since).as_secs_f32() > 0.25 {
             self.close_panel();
             return Ok(false);
         }
@@ -1250,6 +1648,7 @@ impl Dock {
             unsafe {
                 let _ = ShowWindow(self.pane, SW_HIDE);
             }
+            self.follow();
         }
     }
 
@@ -1318,8 +1717,10 @@ impl Dock {
                 Preview { hwnd: w.hwnd, title: w.title.clone(), live }
             })
             .collect();
-        self.gfx.show_windows(&self.panel, size, s, &self.palette, &cells, None)?;
         let area = self.place_panel(i, size.0, size.1);
+        self.follow_at(Some(area));
+        self.gfx.put_panel(&self.panel, &area);
+        self.gfx.show_windows(&self.panel, size, s, &self.palette, &cells, None)?;
         self.open = Some(Open { id, windows, cells, size, area, over: None });
         self.reveal_panel(area);
         Ok(())
@@ -1363,8 +1764,10 @@ impl Dock {
         let words = format!("{}, feels like {}", capital(w.words), deg(w.feels));
         let m = PANEL_MARGIN * s;
         let size = (232.0 * s + m * 2.0, (116.0 + 26.0 * rows.len() as f32) * s + m * 2.0);
-        self.gfx.show_forecast(&self.panel, size, s, &self.palette, [&place.name, &deg(w.celsius), &words], &rows)?;
         let area = self.place_panel(i, size.0, size.1);
+        self.follow_at(Some(area));
+        self.gfx.put_panel(&self.panel, &area);
+        self.gfx.show_forecast(&self.panel, size, s, &self.palette, [&place.name, &deg(w.celsius), &words], &rows)?;
         self.open = Some(Open { id: self.items[i].id, windows: vec![], cells: vec![], size, area, over: None });
         self.reveal_panel(area);
         Ok(())
@@ -1641,6 +2044,44 @@ impl Dock {
 
     // ---- Menus -----------------------------------------------------------------------
 
+    fn app_entries(&self, i: usize) -> Vec<Entry> {
+        let it = &self.items[i];
+        let mut list = vec![];
+        let front = wins::foreground().0 as isize;
+        for w in &it.wins {
+            let mut title: String = w.title.chars().take(60).collect();
+            if title.len() < w.title.len() {
+                title.push('…');
+            }
+            list.push(tick(title, Action::Activate(w.hwnd), w.hwnd == front));
+        }
+        if !it.wins.is_empty() {
+            list.push(Entry::Line);
+        }
+        if it.launch.is_some() {
+            list.push(if it.wins.is_empty() {
+                item("Open", Action::Open)
+            } else {
+                item("New Window", Action::NewWindow)
+            });
+            list.push(if it.pinned {
+                item("Remove from Dock", Action::Unpin)
+            } else {
+                item("Keep in Dock", Action::Keep)
+            });
+        }
+        if self.file_of(it).is_some() {
+            list.push(item("Show in File Explorer", Action::Reveal));
+        }
+        list.push(item("Change Icon…", Action::Icon));
+        if !it.wins.is_empty() {
+            list.push(Entry::Line);
+            let stuck = it.wins.iter().any(|w| wins::hung(w.hwnd));
+            list.push(if stuck { item("Force Quit", Action::ForceQuit) } else { item("Quit", Action::Quit) });
+        }
+        list
+    }
+
     /// What to show, and where.
     fn menu(&mut self) -> Option<(Option<u32>, i32, i32, Vec<Entry>)> {
         unsafe {
@@ -1657,41 +2098,7 @@ impl Dock {
         let it = i.map(|i| &self.items[i]);
         let mut list = vec![];
         match it.map(|i| i.kind) {
-            Some(Kind::App) => {
-                let it = it.unwrap();
-                let front = wins::foreground().0 as isize;
-                for w in &it.wins {
-                    let mut title: String = w.title.chars().take(60).collect();
-                    if title.len() < w.title.len() {
-                        title.push('…');
-                    }
-                    list.push(tick(title, Action::Activate(w.hwnd), w.hwnd == front));
-                }
-                if !it.wins.is_empty() {
-                    list.push(Entry::Line);
-                }
-                if it.launch.is_some() {
-                    list.push(if it.wins.is_empty() {
-                        item("Open", Action::Open)
-                    } else {
-                        item("New Window", Action::NewWindow)
-                    });
-                    list.push(if it.pinned {
-                        item("Remove from Dock", Action::Unpin)
-                    } else {
-                        item("Keep in Dock", Action::Keep)
-                    });
-                }
-                if self.file_of(it).is_some() {
-                    list.push(item("Show in File Explorer", Action::Reveal));
-                }
-                list.push(item("Change Icon…", Action::Icon));
-                if !it.wins.is_empty() {
-                    list.push(Entry::Line);
-                    let stuck = it.wins.iter().any(|w| wins::hung(w.hwnd));
-                    list.push(if stuck { item("Force Quit", Action::ForceQuit) } else { item("Quit", Action::Quit) });
-                }
-            }
+            Some(Kind::App) => list = self.app_entries(i.unwrap()),
             Some(Kind::Bin) => {
                 list.push(item("Open", Action::OpenBin));
                 list.push(Entry::Item {
@@ -1781,6 +2188,16 @@ impl Dock {
                 shell::press(&[VK_LWIN, VK_B]);
             }
             (Action::Exit, _) => post(MSG_QUIT),
+            (Action::BarSettings, _) => settings::open(Some(settings::BAR_PAGE)),
+            (Action::About, _) => shell::open("ms-settings:about", ""),
+            (Action::System, _) => shell::open("ms-settings:", ""),
+            (Action::Store, _) => shell::open("ms-windows-store:", ""),
+            (Action::TaskManager, _) => shell::open("taskmgr.exe", ""),
+            (Action::Lock, _) => shell::lock(),
+            (Action::Sleep, _) => shell::sleep(),
+            (Action::SignOut, _) => shell::end_session("Sign out?", "/l"),
+            (Action::Restart, _) => shell::end_session("Restart the computer?", "/r /t 0"),
+            (Action::ShutDown, _) => shell::end_session("Shut down the computer?", "/s /t 0"),
             _ => {}
         }
         self.dirty = true;
@@ -1790,12 +2207,19 @@ impl Dock {
 
     fn second(&mut self) -> Result<()> {
         self.seconds = self.seconds.wrapping_add(1);
-        if self.gfx.recover_if_lost()? {
+        let lost = self.gfx.recover_if_lost();
+        if lost.is_err() {
+            // Liquid glass doesn't get over a lost graphics card, a fresh start does.
+            note!("the graphics card went away");
+            setup::restart();
+        }
+        if lost? {
             self.glass = None;
             self.relayout()?;
         }
         self.check_glass()?;
         self.reserve.renew_if_lost(self.monitor);
+        self.bar_reserve.renew_if_lost(self.monitor);
 
         if let Some(since) = self.peek {
             let front = wins::class(wins::foreground());
@@ -1823,7 +2247,11 @@ impl Dock {
             self.fullscreen = full;
             self.dirty = true;
         }
-        self.dirty |= self.label.is_some();
+        self.dirty |= self.label.is_some() || self.island.ticks();
+        self.sync_bar()?;
+        if self.seconds % 10 == 2 {
+            self.check_wallpaper()?;
+        }
 
         let t = unsafe { GetLocalTime() };
         if self.today != (t.wMonth, t.wDay) {
@@ -1887,7 +2315,7 @@ impl Dock {
 
     fn check_glass(&mut self) -> Result<()> {
         let still = self.slide == 0.0 && self.amount == 0.0 && !self.dirty && self.press.is_none();
-        if self.glass.is_some() || !self.palette.blur || !still {
+        if self.glass.is_some() || !self.palette.blur || self.palette.look != Background::Frosted || !still {
             return Ok(());
         }
         // The strip of glass above the icons.
@@ -1907,6 +2335,7 @@ impl Dock {
     /// Everything needed to see from afar what is wrong with an icon.
     fn report(&self) {
         let mut out = vec![format!("Dock {}, Windows build {}, {}", env!("CARGO_PKG_VERSION"), windows_build(), std::env::consts::ARCH)];
+        out.push(format!("{} frames, {:.1} ms each, {:?}", self.pace.0, self.pace.1 * 1000.0 / self.pace.0.max(1) as f32, self.palette.look));
         out.push("\r\nICONS".into());
         for it in self.items.iter().filter(|i| i.kind == Kind::App) {
             let l = it.launch.clone().unwrap_or_default();
@@ -1916,6 +2345,14 @@ impl Dock {
                 out.push(format!("         {:x} {:?} {:?} {:?}", w.hwnd, w.title, w.ident.aumid, w.ident.exe));
             }
         }
+        if self.cfg.menu_bar {
+            out.push(format!("\r\nMENU BAR\r\nfront: {:?}\r\n{:?}", self.front, self.status));
+            out.push(format!("island: {}, {:?}", self.island.describe(), self.island.track));
+            let spots = [Spot::Start, Spot::App, Spot::Hidden, Spot::Battery, Spot::Network, Spot::Volume, Spot::Clock];
+            out.push(format!("tray: {}", self.tray.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | ")));
+            let places: Vec<_> = spots.iter().filter_map(|&s| self.bar.span(s).map(|(l, r)| format!("{s:?} {l:.0}-{r:.0}"))).collect();
+            out.push(format!("places: {}, white {}", places.join(", "), self.bar_white));
+        }
         out.push(format!("\r\nTASKBAR\r\n{}", shell::taskbar_report()));
         out.push(format!("\r\nLOG\r\n{}", crate::log::all()));
         let _ = std::fs::write(config::report(), out.join("\r\n"));
@@ -1923,6 +2360,7 @@ impl Dock {
 
     fn shutdown(&mut self) {
         self.reserve.clear();
+        self.bar_reserve.clear();
         taskbar::restore();
     }
 }
@@ -1930,9 +2368,15 @@ impl Dock {
 // ---- Windows ----------------------------------------------------------------------
 
 fn show_menu(input: HWND) {
-    let Some(Some((id, x, y, entries))) = with(|d| {
+    run_menu(input, false, |d| {
         d.press = None;
-        let m = d.menu();
+        d.menu()
+    });
+}
+
+fn run_menu(input: HWND, down: bool, make: impl FnOnce(&mut Dock) -> Option<(Option<u32>, i32, i32, Vec<Entry>)>) {
+    let Some(Some((id, x, y, entries))) = with(|d| {
+        let m = make(d);
         d.menu_open = m.is_some();
         d.dirty = true;
         m
@@ -1943,7 +2387,7 @@ fn show_menu(input: HWND) {
     // The menu runs its own message loop; a timer keeps the dock alive meanwhile.
     MENU_FOCUSED.store(false, Relaxed);
     unsafe { SetTimer(Some(host), TIMER_MENU, 15, None) };
-    let picked = menu::show(input, x, y, entries);
+    let picked = menu::show(input, x, y, down, entries);
     unsafe {
         let _ = KillTimer(Some(host), TIMER_MENU);
     }
@@ -1954,6 +2398,130 @@ fn show_menu(input: HWND) {
             d.act(id, a);
         }
     });
+}
+
+fn track_leave(h: HWND) {
+    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
+}
+
+fn spot(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xFFFF) as i16 as f32, (lp.0 >> 16 & 0xFFFF) as i16 as f32)
+}
+
+unsafe extern "system" fn bar_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let input = wins::hwnd(INPUT.load(Relaxed));
+    match msg {
+        WM_MOUSEMOVE => {
+            track_leave(h);
+            let (x, y) = spot(lp);
+            with(|d| d.bar_move(x, y));
+        }
+        WM_MOUSELEAVE => {
+            with(|d| {
+                d.bar_over = None;
+                d.sync_bar()
+            });
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = spot(lp);
+            let hit = with(|d| {
+                if d.on_grip(y) {
+                    d.bar_grip = Some(d.cfg.bar_height * d.scale - y);
+                    SetCapture(h);
+                    return None;
+                }
+                d.island.close();
+                let s = d.bar.at(x);
+                if let Some(s) = s {
+                    d.bar_click(s);
+                }
+                s
+            });
+            if let Some(Some(s @ (Spot::Start | Spot::App))) = hit {
+                run_menu(input, true, |d| d.bar_menu(Some(s)));
+            }
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with(Dock::bar_release);
+        }
+        WM_CAPTURECHANGED => {
+            with(Dock::bar_release);
+        }
+        WM_RBUTTONUP => {
+            let x = spot(lp).0;
+            // An app's icon has a menu of its own.
+            let theirs = with(|d| match d.bar.at(x) {
+                Some(Spot::Tray(i)) => {
+                    d.press_tray(i, true);
+                    true
+                }
+                _ => false,
+            });
+            if theirs != Some(true) {
+                run_menu(input, true, |d| {
+                    unsafe {
+                        let _ = GetCursorPos(&mut d.cursor);
+                    }
+                    d.bar_menu(None)
+                });
+            }
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(h, &mut p);
+            let grip = with(|d| d.bar_grip.is_some() || d.on_grip(p.y as f32)).unwrap_or(false);
+            SetCursor(LoadCursorW(None, if grip { IDC_SIZENS } else { IDC_ARROW }).ok());
+            return LRESULT(1);
+        }
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+unsafe extern "system" fn island_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            track_leave(h);
+            with(|d| {
+                d.island.hover(Some(spot(lp)));
+                d.dirty = true;
+            });
+        }
+        WM_MOUSELEAVE => {
+            with(|d| {
+                d.island.hover(None);
+                d.dirty = true;
+            });
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = spot(lp);
+            with(|d| {
+                if let (Some(b), Some(p)) = (d.island.click(x, y), &d.player) {
+                    p.press(b);
+                }
+                d.dirty = true;
+            });
+        }
+        WM_RBUTTONUP => run_menu(wins::hwnd(INPUT.load(Relaxed)), true, |d| {
+            unsafe {
+                let _ = GetCursorPos(&mut d.cursor);
+            }
+            d.bar_menu(None)
+        }),
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+            return LRESULT(1);
+        }
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
 }
 
 unsafe extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2088,6 +2656,7 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 with(|d| {
                     d.reserve_later = false;
                     d.update_reserve();
+                    let _ = d.sync_bar();
                 });
             }
             TIMER_SECOND => {
@@ -2106,9 +2675,35 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         MSG_REPLY => {
             with(Dock::receive);
         }
+        MSG_MOVED => {
+            MOVED.store(false, Relaxed);
+            if with(|d| {
+                d.follow();
+                d.cfg.hiding == Hiding::Smart
+            }) == Some(true)
+            {
+                post(MSG_REFRESH);
+            }
+        }
         MSG_TASKBAR => {
             // Explorer writes its shortcuts and its list one after the other.
             SetTimer(Some(h), TIMER_TASKBAR, 800, None);
+        }
+        MSG_PRETEND => {
+            with(|d| {
+                let mut s = d.status.clone().unwrap_or_default();
+                let (percent, on) = ((lp.0 & 0xFF) as u8, lp.0 & 0x100 != 0);
+                if wp.0 == 1 {
+                    s.volume.get_or_insert(status::Volume { percent: 0, muted: true });
+                    d.status = Some(s.clone());
+                    s.volume = Some(status::Volume { percent, muted: on });
+                } else {
+                    s.battery.get_or_insert(status::Battery { percent: 0, plugged: !on });
+                    d.status = Some(s.clone());
+                    s.battery = Some(status::Battery { percent, plugged: on });
+                }
+                let _ = d.show_status(s);
+            });
         }
         MSG_REPORT => {
             with(|d| d.report());
@@ -2132,6 +2727,7 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with(|d| {
                 d.reserve.clear();
+                d.bar_reserve.clear();
                 d.relayout()
             });
         }
@@ -2141,13 +2737,20 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 with(Dock::relayout);
             }
         }
+        WM_POWERBROADCAST => {
+            with(|d| d.status_watch.as_ref().map(|w| w.look()));
+            return LRESULT(1);
+        }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if wp.0 != 0 => {
             with(Dock::shutdown);
         }
         MSG_HAND_OVER => {
             // The taskbar stays hidden, and so does the note of how it was before.
-            with(|d| d.reserve.clear());
+            with(|d| {
+                d.reserve.clear();
+                d.bar_reserve.clear();
+            });
             PostQuitMessage(taskbar::HANDED_OVER);
         }
         MSG_QUIT => {
@@ -2168,9 +2771,12 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             with(|d| {
                 taskbar::hide();
                 d.reserve.clear();
+                d.bar_reserve.clear();
                 d.update_reserve();
+                let _ = d.sync_bar();
             });
             watch_taskbar();
+            with(|d| d.tray_watch.as_ref().map(|t| t.look()));
         }
         _ => return DefWindowProcW(h, msg, wp, lp),
     }
@@ -2186,6 +2792,11 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object
         EVENT_OBJECT_SHOW => {}
         // Buttons and lists move about inside their windows all the time.
         EVENT_OBJECT_LOCATIONCHANGE if GetAncestor(h, GA_ROOT) != h => {}
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if !MOVED.swap(true, Relaxed) {
+                post(MSG_MOVED);
+            }
+        }
         _ => post(MSG_REFRESH),
     }
 }
@@ -2239,6 +2850,8 @@ pub fn run(crashes: u32) -> Result<i32> {
         let pane = create(PANEL_CLASS, Some(panel_proc), (base & !WS_EX_LAYERED) | WS_EX_NOREDIRECTIONBITMAP)?;
         let input = create(INPUT_CLASS, Some(input_proc), base | WS_EX_ACCEPTFILES)?;
         INPUT.store(input.0 as isize, Relaxed);
+        let shown = (base & !WS_EX_LAYERED) | WS_EX_NOREDIRECTIONBITMAP;
+        let (bar, island) = (create(BAR_CLASS, Some(bar_proc), shown)?, create(ISLAND_CLASS, Some(island_proc), shown)?);
         // Barely there, but enough to count as solid when the mouse asks.
         SetLayeredWindowAttributes(input, COLORREF(0), 1, LWA_ALPHA)?;
         let on = windows::core::BOOL(1);
@@ -2265,7 +2878,9 @@ pub fn run(crashes: u32) -> Result<i32> {
         };
         cfg.pins.dedup();
 
-        let mut dock = Dock::new(host, input, canvas, pane, cfg)?;
+        // After crashing twice in a row, do without the riskiest part.
+        let lens = cfg.background == Background::Liquid && crashes < 2 && crate::glass::works();
+        let mut dock = Dock::new([host, input, canvas, pane, bar, island], cfg, lens)?;
         // Only now that there is something to put in its place.
         taskbar::spawn_guard(crashes);
         if crashes > 0 {
@@ -2284,7 +2899,7 @@ pub fn run(crashes: u32) -> Result<i32> {
             SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         watch_taskbar();
-        watch_moves(with(|d| d.cfg.hiding == Hiding::Smart).unwrap_or(false));
+        watch_moves(with(|d| d.minds_moves()).unwrap_or(false));
         shell::watch_bin(host, MSG_BIN);
         shell::watch_taskbar_pins(host, MSG_TASKBAR);
         // Whatever was pinned while the dock wasn't running. Right after signing
@@ -2304,7 +2919,14 @@ pub fn run(crashes: u32) -> Result<i32> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if with(|d| d.dirty).unwrap_or(false) {
+            if with(|d| {
+                if !d.dirty {
+                    d.gfx.commit();
+                }
+                d.dirty
+            })
+            .unwrap_or(false)
+            {
                 with(Dock::frame);
                 // Wait for the screen, not a timer: smooth at any refresh rate.
                 if DwmFlush().is_err() {
