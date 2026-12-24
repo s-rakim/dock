@@ -57,6 +57,15 @@ enum Fit {
     Right,
 }
 
+/// Opened by the taskbar, a flyout takes the focus and is on top. Opened from
+/// here it stays behind whatever window is in front, unseen.
+fn bring_forward(h: HWND) {
+    unsafe {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
 /// Where the things in a window start. `None` while there are none.
 fn content_top(ui: &IUIAutomation2, h: HWND, r: &RECT) -> Option<i32> {
     unsafe {
@@ -107,8 +116,13 @@ fn hang(wanted: impl Fn(&str, HWND) -> bool, at: POINT, screen: RECT, fit: Fit) 
                 if seen.is_none() {
                     note!("{} at {r:?}, with things from {top}, hangs from {}", wins::class(h), at.y);
                     seen = Some(Instant::now());
+                    if fit == Fit::Middle {
+                        bring_forward(h);
+                    }
                 }
-                let y = r.top + at.y - top;
+                let tall = r.bottom - r.top;
+                // What it shows may well start at its top. Then it has to fit.
+                let y = if top - r.top > tall / 8 { r.top + at.y - top } else { at.y.min(screen.bottom - tall).max(screen.top) };
                 if r.left != x || (r.top - y).abs() > 1 {
                     let how = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                     unsafe {
@@ -203,8 +217,54 @@ pub fn hidden_apps(at: POINT, screen: RECT) {
     });
 }
 
-pub fn quick_settings(at: POINT, screen: RECT) {
+/// Against the right edge, as most of them are. Several things in Windows are of
+/// this class.
+fn is_side_panel(c: &str, h: HWND, screen: RECT) -> bool {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    let narrow = (r.right - r.left) * 2 < screen.right - screen.left;
+    c == "Windows.UI.Core.CoreWindow" && narrow && r.right >= screen.right - 40
+}
+
+/// Windows 10 has a list of networks of its own. Asked for again it opens again,
+/// so a second click has to close it.
+pub fn networks(at: POINT, screen: RECT) {
+    // The other panels on that side are as high as the screen.
+    let list = visible(|c, h| {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(h, &mut r);
+        }
+        is_side_panel(c, h, screen) && (r.bottom - r.top) * 10 < (screen.bottom - screen.top) * 9
+    });
+    if list.is_some_and(|h| h == wins::foreground()) {
+        return shell::press(&[VK_ESCAPE]);
+    }
+    shell::open("ms-availablenetworks:", "");
+    thread::spawn(move || hang(move |c, h| is_side_panel(c, h, screen), at, screen, Fit::Right));
+}
+
+/// And a slider for the volume, which goes away when something else is clicked.
+pub fn volume(at: POINT, screen: RECT) {
+    let is_it = |c: &str, h: HWND| c == "#32770" && wins::program_of(h).is_some_and(|p| p.to_lowercase().ends_with(r"\sndvol.exe"));
+    if let Some(h) = visible(is_it) {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+    shell::open("sndvol.exe", &format!("-f {}", (at.y as u32) << 16 | at.x as u32 & 0xFFFF));
+    thread::spawn(move || hang(is_it, at, screen, Fit::Middle));
+}
+
+pub fn quick_settings(at: POINT, screen: RECT, win11: bool) {
     shell::press(&[VK_LWIN, VK_A]);
+    if !win11 {
+        // The Action Center is as high as the screen, and in its place.
+        return;
+    }
     thread::spawn(move || hang(|c, _| c == SETTINGS, at, screen, Fit::Right));
 }
 
@@ -215,15 +275,6 @@ pub fn notifications(at: POINT, screen: RECT, win11: bool) {
         shell::press(&[VK_LWIN, VK_MENU, VK_D]);
     }
     thread::spawn(move || {
-        // Several things in Windows are of this class. This one hugs the right edge.
-        let is_it = |c: &str, h: HWND| {
-            let mut r = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(h, &mut r);
-            }
-            let narrow = (r.right - r.left) * 2 < screen.right - screen.left;
-            c == "Windows.UI.Core.CoreWindow" && narrow && r.right >= screen.right - 40
-        };
-        hang(is_it, at, screen, Fit::Right);
+        hang(move |c, h| is_side_panel(c, h, screen), at, screen, Fit::Right);
     });
 }

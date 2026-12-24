@@ -4,7 +4,7 @@ use crate::{
     bar::{self, Spot},
     apps, note,
     art::{self, Art},
-    config::{self, Background, Config, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
+    config::{self, Background, Config, ControlsIcon, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
     flyout,
     ident::{self, Ident},
     island::{Flash, Island, Now},
@@ -79,6 +79,7 @@ const TIMER_BIN: usize = 4;
 const TIMER_RESERVE: usize = 5;
 const TIMER_GRACE: usize = 6;
 const TIMER_TASKBAR: usize = 7;
+const TIMER_EDGE: usize = 8;
 
 // At 100% scaling.
 const PAD_TOP: f32 = 8.0;
@@ -170,6 +171,8 @@ enum Reply {
     Picture { id: u32, path: String, image: Option<Image> },
     App { id: u32, name: Option<String>, launch: Option<Pin>, image: Option<Image> },
     Bin { empty: bool, image: Option<Image> },
+    /// For an app on the menu bar.
+    BarPin { key: String, path: String, image: Image },
 }
 
 impl Item {
@@ -194,6 +197,9 @@ impl Item {
 }
 
 /// What hangs over the dock at the moment.
+/// Instead of an icon's number, for the panel that hangs from the menu bar.
+const FROM_BAR: u32 = u32::MAX;
+
 struct Open {
     /// The icon it belongs to.
     id: u32,
@@ -264,6 +270,13 @@ pub struct Dock {
     menu_open: bool,
     fullscreen: bool,
     gone: bool,
+    /// Called up although an app is in the way.
+    summoned: bool,
+    /// Something that is always on top covers the edge.
+    blocked: bool,
+    watching: bool,
+    /// Tenths of a second: how long the pointer has pushed, or has been away.
+    pushing: u32,
     peek: Option<Instant>,
     /// A window reaches into the dock's place.
     covered: bool,
@@ -288,6 +301,9 @@ pub struct Dock {
     bar_grip: Option<f32>,
     /// What to write in, to be seen on this wallpaper.
     bar_white: bool,
+    bar_apps: Vec<bar::App>,
+    /// The last window in front that had no icon, so as to look only once.
+    looked_for: isize,
     /// The app in front, or that was before the dock itself was used.
     front: Option<(u32, String)>,
     status: Option<Status>,
@@ -408,7 +424,16 @@ fn idle_for() -> Duration {
     }
 }
 
-fn is_windows_11() -> bool {
+/// Whether the look that was chosen takes pictures of what is behind it.
+fn wants_lens(c: &Config) -> bool {
+    match c.background {
+        Background::Liquid => true,
+        Background::Frosted => !is_windows_11(),
+        Background::None => false,
+    }
+}
+
+pub fn is_windows_11() -> bool {
     windows_build() >= 22000
 }
 
@@ -441,7 +466,7 @@ impl Dock {
     fn new([host, input, canvas, pane, bar, island]: [HWND; 6], cfg: Config, lens: bool) -> Result<Self> {
         let (tx, rx) = channel();
         let gfx = Renderer::new(canvas, lens)?;
-        let lens_tried = cfg.background == Background::Liquid;
+        let lens_tried = wants_lens(&cfg);
         Ok(Dock {
             panel: gfx.panel(pane)?,
             bar: bar::Bar::new(&gfx, bar)?,
@@ -449,6 +474,8 @@ impl Dock {
             bar_over: None,
             bar_grip: None,
             bar_white: true,
+            bar_apps: vec![],
+            looked_for: 0,
             front: None,
             status: None,
             status_watch: None,
@@ -468,7 +495,7 @@ impl Dock {
             monitor: RECT::default(),
             scale: 1.0,
             size: 0.0,
-            palette: Palette { dark: false, blur: false, look: Background::Frosted },
+            palette: Palette { dark: false, blur: false, mirrored: false, look: Background::Frosted },
             lens_tried,
             accent: [0; 3],
             reserve_later: false,
@@ -486,6 +513,10 @@ impl Dock {
             menu_open: false,
             fullscreen: false,
             gone: false,
+            summoned: false,
+            blocked: false,
+            watching: false,
+            pushing: 0,
             peek: None,
             covered: false,
             open: None,
@@ -551,8 +582,54 @@ impl Dock {
         let line = self.make(Kind::Line, "")?;
         self.items.push(line);
         self.sync_own()?;
+        self.sync_bar_apps();
         self.size = 0.0;
         self.refresh()
+    }
+
+    /// Fetches the icons of the apps on the menu bar.
+    fn sync_bar_apps(&mut self) {
+        let mut had = std::mem::take(&mut self.bar_apps);
+        for pin in self.cfg.bar_pins.clone() {
+            let key = shell::key_of(&pin);
+            let path = self.cfg.picture(&key).to_owned();
+            if let Some(i) = had.iter().position(|a| a.pin == pin && a.path == path) {
+                self.bar_apps.push(had.swap_remove(i));
+                continue;
+            }
+            self.bar_apps.push(bar::App { pin: pin.clone(), key: key.clone(), path: path.clone(), face: None, version: 0 });
+            let tx = self.tx.clone();
+            shell::background(move || {
+                let tell = |image: Image| {
+                    // One size for all. The bar scales it down.
+                    let look = tiles::Look { style: tiles::Style::Original, scale: 100 };
+                    let image = tiles::icon(&image, 96, look, tiles::Choice::Auto);
+                    let _ = tx.send(Reply::BarPin { key: key.clone(), path: path.clone(), image });
+                    post(MSG_REPLY);
+                };
+                if let Some(own) = (!path.is_empty()).then(|| shell::picture(&path)).flatten() {
+                    return tell(own);
+                }
+                shell::watch_icon(&apps::mend(&pin).unwrap_or(pin), tell);
+            });
+        }
+    }
+
+    fn on_bar(&self, it: &Item) -> Option<usize> {
+        let key = it.key();
+        let target = it.launch.as_ref().map(|l| &l.target);
+        self.bar_apps.iter().position(|a| a.key == key || Some(&a.pin.target) == target)
+    }
+
+    /// The same as its icon on the dock would do, if it has one.
+    fn open_bar_app(&mut self, n: usize) {
+        let Some(i) = self.items.iter().position(|i| i.kind == Kind::App && self.on_bar(i) == Some(n)) else {
+            if let Some(a) = self.bar_apps.get(n) {
+                shell::start(&a.pin, "", |_| {});
+            }
+            return;
+        };
+        self.click(i, false);
     }
 
     /// Adds and retires the dock's own icons to match the settings.
@@ -560,7 +637,7 @@ impl Dock {
         let c = &self.cfg;
         let wanted = [
             (Kind::Launchpad, if c.start_icon == StartIcon::Grid { "Launchpad" } else { "Start" }, c.launchpad),
-            (Kind::Controls, "Control Center", c.control_center),
+            (Kind::Controls, c.controls_icon.name(), c.control_center),
             (Kind::Weather, "Weather", c.weather),
             (Kind::Calendar, "Calendar", c.calendar),
             (Kind::Bin, "Recycle Bin", c.recycle_bin),
@@ -572,7 +649,10 @@ impl Dock {
                     StartIcon::Logo => Own::Logo,
                     StartIcon::Grid => Own::Grid,
                 })),
-                Kind::Controls => Some(Art::Own(Own::Controls)),
+                Kind::Controls => Some(Art::Own(match self.cfg.controls_icon {
+                    ControlsIcon::Gear => Own::Gear,
+                    ControlsIcon::Switches => Own::Controls,
+                })),
                 Kind::Weather => Some(self.weather_art()),
                 Kind::Calendar => Some(self.calendar()),
                 _ => None,
@@ -626,9 +706,14 @@ impl Dock {
     }
 
     /// Takes on changed settings, touching only what they affect.
+    /// Whether the glass is made from pictures of what is behind it.
+    fn has_panes(&self) -> bool {
+        self.palette.look == Background::Liquid || (self.palette.look == Background::Frosted && self.palette.mirrored)
+    }
+
     /// Whether it matters where other windows are.
     fn minds_moves(&self) -> bool {
-        self.cfg.hiding == Hiding::Smart || self.palette.look == Background::Liquid
+        self.cfg.hiding == Hiding::Smart || self.has_panes()
     }
 
     fn apply(&mut self, new: Config) -> Result<()> {
@@ -639,7 +724,7 @@ impl Dock {
             return Ok(());
         }
         let own = |c: &Config| {
-            (c.launchpad, c.control_center, c.calendar, c.recycle_bin, c.weather, c.start_icon, c.degrees, c.place.clone())
+            (c.launchpad, c.control_center, c.calendar, c.recycle_bin, c.weather, c.start_icon, c.controls_icon, c.degrees, c.place.clone())
         };
         if old.pins != c.pins {
             self.populate()?;
@@ -647,9 +732,10 @@ impl Dock {
             self.sync_own()?;
         }
         self.sync_pictures()?;
+        self.sync_bar_apps();
         self.ask_weather();
         watch_moves(self.minds_moves());
-        if self.cfg.background == Background::Liquid && !self.gfx.has_lens() && !self.lens_tried {
+        if wants_lens(&self.cfg) && !self.gfx.has_lens() && !self.lens_tried {
             // It takes another kind of compositor, which is chosen at the start.
             self.lens_tried = true;
             if crate::glass::works() {
@@ -743,7 +829,7 @@ impl Dock {
     /// Looks the weather up when it is time to: every half hour, or five minutes
     /// after a failure.
     fn ask_weather(&mut self) {
-        let Some(place) = self.cfg.place.clone().filter(|_| self.cfg.weather) else { return };
+        let Some(place) = self.cfg.place.clone().filter(|_| self.cfg.weather || (self.cfg.menu_bar && self.cfg.bar_weather)) else { return };
         let fresh = |at: &Instant, minutes: u64| at.elapsed().as_secs() < minutes * 60;
         let known = self.weather.as_ref().is_some_and(|(p, _, at)| *p == place && fresh(at, 30));
         let asked = self.weather_asked.as_ref().is_some_and(|(p, at)| *p == place && fresh(at, 5));
@@ -761,6 +847,7 @@ impl Dock {
     }
 
     fn show_weather(&mut self) -> Result<()> {
+        self.sync_bar()?;
         let art = self.weather_art();
         let Some(it) = self.items.iter_mut().find(|i| i.kind == Kind::Weather) else { return Ok(()) };
         it.art = Some(art);
@@ -829,6 +916,12 @@ impl Dock {
                     it.picture.1 = image;
                     it.reading = false;
                     self.paint(&[id])?;
+                }
+                Reply::BarPin { key, path, image } => {
+                    if let Some(a) = self.bar_apps.iter_mut().find(|a| a.key == key && a.path == path) {
+                        a.face = Some(image);
+                        a.version += 1;
+                    }
                 }
                 Reply::Bin { empty, image } => {
                     self.bin_empty = Some(empty);
@@ -918,6 +1011,7 @@ impl Dock {
             unsafe { SetTimer(Some(wins::hwnd(HOST.load(Relaxed))), TIMER_GRACE, GRACE.as_millis() as u32 + 30, None) };
         }
         self.fullscreen = wins::foreground_is_fullscreen(self.monitor);
+        self.mind_edge();
         self.look_at_front();
         self.sync_bar()?;
         self.follow();
@@ -1015,12 +1109,16 @@ impl Dock {
             Theme::Auto => system_is_dark(),
             t => t == Theme::Dark,
         };
-        let blur = self.glass != Some(false) && render::can_blur();
+        let (can, lens) = (render::can_blur(), self.gfx.has_lens());
+        // Windows 10 accepts the request for a blur, and doesn't do it.
+        let mirrored = can && lens && (!is_windows_11() || self.glass == Some(false));
+        let blur = can && (mirrored || self.glass != Some(false));
         let look = match self.cfg.background {
-            Background::Liquid if !(self.gfx.has_lens() && render::can_blur()) => Background::Frosted,
+            Background::Liquid if !(lens && can) => Background::Frosted,
             b => b,
         };
-        self.palette = Palette { dark, blur, look };
+        self.palette = Palette { dark, blur, mirrored, look };
+        watch_moves(self.minds_moves());
         self.accent = render::accent();
         menu::follow_theme(dark);
         self.size = 0.0;
@@ -1070,7 +1168,7 @@ impl Dock {
 
     /// `panel`: where one is, or is about to be.
     fn follow_at(&mut self, panel: Option<RECT>) {
-        if self.palette.look != Background::Liquid || self.gone {
+        if !self.has_panes() || self.gone {
             return;
         }
         let [left, top, right, bottom] = self.resting_place();
@@ -1078,7 +1176,8 @@ impl Dock {
         let mut places = vec![RECT { left: left - swell, top, right: right + swell, bottom }];
         places.extend(panel);
         // As small as can be, with room for the blur to reach out.
-        let (m, room) = (self.monitor, (16.0 * self.scale) as i32);
+        let far = if self.palette.look == Background::Frosted { 44.0 } else { 16.0 };
+        let (m, room) = (self.monitor, (far * self.scale) as i32);
         let mut area = places[0];
         for p in &places {
             area = RECT {
@@ -1094,7 +1193,7 @@ impl Dock {
             right: (area.right + room).min(m.right),
             bottom: m.bottom,
         };
-        if self.gfx.set_area(area, self.scale).unwrap_or(false) {
+        if self.gfx.set_area(area).unwrap_or(false) {
             // Everything made of glass has to be placed anew, and all in one go:
             // the next frame does that, and shows it.
             self.dirty = true;
@@ -1147,13 +1246,20 @@ impl Dock {
             white: self.bar_white,
             win11: is_windows_11(),
             app: self.front.as_ref().filter(|_| c.bar_app).map(|f| f.1.clone()).unwrap_or_default(),
-            clock: if c.bar_clock { format!("{}   {}", local_date(w!("ddd d MMM")), local_time()) } else { String::new() },
+            clock: if c.bar_clock { format!("{}  {}", local_date(w!("ddd MMM d")), local_time()) } else { String::new() },
             hidden: c.bar_hidden,
             tray: self.tray.iter().filter(|_| c.bar_hidden).map(|t| t.id).collect(),
+            pins: self.bar_apps.iter().map(|a| (a.key.clone(), a.version)).collect(),
+            weather: c.bar_weather.then(|| match self.current_weather() {
+                Some(w) => (w.sky, weather::degrees(w.celsius, self.fahrenheit())),
+                None => (Sky::Unknown, String::new()),
+            }),
+            search: c.bar_search,
+            controls: c.bar_controls,
             status: self.status.clone().filter(|_| c.bar_status),
             over: self.bar_over,
         };
-        self.bar.draw(&self.gfx, look, &self.tray)?;
+        self.bar.draw(&self.gfx, look, &self.tray, &self.bar_apps)?;
         show(self.bar.hwnd, true);
 
         let gap = (3.0 * k).round();
@@ -1290,8 +1396,21 @@ impl Dock {
             Spot::Hidden => flyout::hidden_apps(at, self.monitor),
             _ if flyout::close_hidden() => {}
             Spot::Tray(i) => self.press_tray(i, false),
-            Spot::Battery | Spot::Network | Spot::Volume => flyout::quick_settings(at, self.monitor),
+            Spot::Pin(i) => self.open_bar_app(i),
+            Spot::Network if !is_windows_11() => flyout::networks(at, self.monitor),
+            Spot::Volume if !is_windows_11() => flyout::volume(at, self.monitor),
+            Spot::Battery | Spot::Network | Spot::Volume => flyout::quick_settings(at, self.monitor, is_windows_11()),
             Spot::Clock => flyout::notifications(at, self.monitor, is_windows_11()),
+            Spot::Search => shell::press(&[VK_LWIN, VK_S]),
+            Spot::Controls => flyout::quick_settings(at, self.monitor, is_windows_11()),
+            Spot::Weather if self.cfg.place.is_none() => settings::open(Some(settings::WEATHER_PAGE)),
+            Spot::Weather => {
+                if self.open.as_ref().is_some_and(|o| o.id == FROM_BAR) {
+                    self.close_panel();
+                } else {
+                    let _ = self.open_forecast(None);
+                }
+            }
             // These are menus.
             Spot::Start | Spot::App => {}
         }
@@ -1336,10 +1455,103 @@ impl Dock {
                 let (x, y) = place(Spot::App);
                 Some((Some(id), x, y, self.app_entries(i)))
             }
+            Some(Spot::Pin(i)) => {
+                let (x, y) = place(Spot::Pin(i));
+                let list = vec![
+                    item(format!("Open {}", self.bar_apps.get(i)?.pin.name), Action::OpenBarPin(i)),
+                    item("Remove from Menu Bar", Action::OffBar(i)),
+                    Entry::Line,
+                    item("Menu Bar Settings…", Action::BarSettings),
+                ];
+                Some((None, x, y, list))
+            }
             _ => {
                 let y = place(Spot::Start).1;
                 Some((None, self.cursor.x, y, vec![item("Menu Bar Settings…", Action::BarSettings)]))
             }
+        }
+    }
+
+    // ---- Behind other windows ----------------------------------------------------
+
+    /// An app has the whole screen, and nobody has asked for the dock.
+    fn shut_out(&self) -> bool {
+        self.fullscreen && !self.summoned
+    }
+
+    /// Above everything, windows that are always on top included.
+    fn raise(&self) {
+        for h in [self.canvas, self.input] {
+            for place in [HWND_TOPMOST, HWND_TOP] {
+                unsafe {
+                    let _ = SetWindowPos(h, Some(place), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+
+    /// Whether the pointer can get to the edge that brings the dock up.
+    fn edge_is_free(&self) -> bool {
+        let p = POINT { x: self.monitor.left + self.middle() as i32, y: self.monitor.bottom - 1 };
+        unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) == self.input }
+    }
+
+    /// Apps can be in the way of that edge: with all of the screen, or with a
+    /// window that is always on top. Then the pointer has to be watched instead.
+    fn mind_edge(&mut self) {
+        let tucked = self.cfg.hiding != Hiding::Never && self.slide > 0.5 && self.peek.is_none();
+        self.blocked = !self.fullscreen && tucked && !self.edge_is_free() && {
+            self.raise();
+            !self.edge_is_free()
+        };
+        let watch = (self.fullscreen && self.cfg.over_fullscreen) || self.blocked;
+        if !watch && self.summoned {
+            self.summoned = false;
+            self.dirty = true;
+        }
+        if watch != self.watching {
+            self.watching = watch;
+            self.pushing = 0;
+            let host = Some(wins::hwnd(HOST.load(Relaxed)));
+            unsafe {
+                if watch {
+                    SetTimer(host, TIMER_EDGE, 100, None);
+                } else {
+                    let _ = KillTimer(host, TIMER_EDGE);
+                }
+            }
+        }
+    }
+
+    /// Ten times a second while an app is in the way. Pushing against the edge
+    /// for a moment brings the dock up. Passing by doesn't, and neither does a
+    /// game that has put the pointer away.
+    fn feel_edge(&mut self) {
+        let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        if unsafe { GetCursorInfo(&mut c) }.is_err() {
+            return;
+        }
+        let (p, m) = (c.ptScreenPos, self.monitor);
+        let half = (self.layout.right - self.layout.left) / 2.0;
+        let along = ((p.x - m.left) as f32 - self.middle()).abs() <= half;
+        if self.summoned {
+            let used = self.hover || self.menu_open || self.open.is_some() || self.press.is_some();
+            self.pushing = if used { 8 } else { self.pushing.saturating_sub(1) };
+            if self.pushing == 0 {
+                self.summoned = false;
+                self.dirty = true;
+            }
+        } else if p.y >= m.bottom - 1 && p.y < m.bottom && along && c.flags == CURSOR_SHOWING {
+            self.pushing += 1;
+            if self.pushing >= 3 {
+                note!("called up from behind an app");
+                self.summoned = true;
+                self.pushing = 8;
+                self.dirty = true;
+                self.raise();
+            }
+        } else {
+            self.pushing = 0;
         }
     }
 
@@ -1383,7 +1595,7 @@ impl Dock {
             return false;
         }
         if self.slide > 0.5 && !self.hover {
-            return self.cfg.hiding != Hiding::Never && up <= 2.0;
+            return (self.cfg.hiding != Hiding::Never || self.summoned) && up <= 2.0;
         }
         let bar = self.bar_height() + self.cfg.edge_gap * self.scale;
         let icon = self
@@ -1409,10 +1621,12 @@ impl Dock {
             let _ = GetCursorPos(&mut self.cursor);
         }
         let dragging = self.press.as_ref().is_some_and(|p| p.dragging);
-        let away = self.fullscreen || self.peek.is_some();
+        let away = self.shut_out() || self.peek.is_some();
         if !self.menu_open && !dragging {
             let on_dock = !away && self.is_over();
-            let over = on_dock || (!away && self.in_panel());
+            // The one under the menu bar has nothing to do with the dock.
+            let below_bar = self.open.as_ref().is_some_and(|o| o.id == FROM_BAR);
+            let over = on_dock || (!away && !below_bar && self.in_panel());
             if on_dock || !over {
                 self.aim = self.cursor_x();
             }
@@ -1521,7 +1735,7 @@ impl Dock {
         self.place_label(mid, floor, dragging)?;
         self.place_input();
         // Games run best with nothing at all on top of them.
-        let gone = self.fullscreen && self.slide == 1.0;
+        let gone = self.shut_out() && self.slide == 1.0;
         if gone != self.gone {
             self.gone = gone;
             let how = if gone { SW_HIDE } else { SW_SHOWNOACTIVATE };
@@ -1589,7 +1803,8 @@ impl Dock {
             self.resting = None;
             return Ok(false);
         }
-        let inside = self.in_panel();
+        let below_bar = self.open.as_ref().is_some_and(|o| o.id == FROM_BAR);
+        let inside = self.in_panel() || (below_bar && self.bar_over == Some(Spot::Weather));
         // On its way up to the panel the pointer may well cross other icons.
         if self.cursor.y < self.rise.0 {
             self.rise.1 = now;
@@ -1746,7 +1961,8 @@ impl Dock {
         self.open_windows(i)
     }
 
-    fn open_forecast(&mut self, i: usize) -> Result<()> {
+    /// Over an icon on the dock, or under the one on the menu bar.
+    fn open_forecast(&mut self, i: Option<usize>) -> Result<()> {
         let (Some(place), Some(w)) = (self.cfg.place.clone(), self.current_weather().cloned()) else { return Ok(()) };
         let (s, f) = (self.scale, self.fahrenheit());
         let deg = |c| weather::degrees(c, f);
@@ -1764,11 +1980,21 @@ impl Dock {
         let words = format!("{}, feels like {}", capital(w.words), deg(w.feels));
         let m = PANEL_MARGIN * s;
         let size = (232.0 * s + m * 2.0, (116.0 + 26.0 * rows.len() as f32) * s + m * 2.0);
-        let area = self.place_panel(i, size.0, size.1);
+        let (id, area) = match i {
+            Some(i) => (self.items[i].id, self.place_panel(i, size.0, size.1)),
+            None => {
+                let (at, m) = (self.below(Spot::Weather), self.monitor);
+                let (w, h) = (size.0.ceil() as i32, size.1.ceil() as i32);
+                let left = (at.x - w / 2).clamp(m.left, (m.right - w).max(m.left));
+                let top = at.y - (PANEL_MARGIN * s) as i32;
+                (FROM_BAR, RECT { left, top, right: left + w, bottom: top + h })
+            }
+        };
         self.follow_at(Some(area));
         self.gfx.put_panel(&self.panel, &area);
         self.gfx.show_forecast(&self.panel, size, s, &self.palette, [&place.name, &deg(w.celsius), &words], &rows)?;
-        self.open = Some(Open { id: self.items[i].id, windows: vec![], cells: vec![], size, area, over: None });
+        self.open = Some(Open { id, windows: vec![], cells: vec![], size, area, over: None });
+        self.dirty = true;
         self.reveal_panel(area);
         Ok(())
     }
@@ -1811,7 +2037,7 @@ impl Dock {
     fn place_input(&mut self) {
         let (mid, m) = (self.middle(), self.monitor);
         let up = if self.slide > 0.5 {
-            if self.cfg.hiding != Hiding::Never && self.peek.is_none() && !self.fullscreen { 2.0 } else { 0.0 }
+            if (self.cfg.hiding != Hiding::Never || self.summoned) && self.peek.is_none() && !self.shut_out() { 2.0 } else { 0.0 }
         } else if self.hover {
             (self.bar_height() + self.cfg.edge_gap * self.scale).max(self.zoomed() + (PAD_BOTTOM + self.cfg.edge_gap) * self.scale)
         } else {
@@ -1955,6 +2181,7 @@ impl Dock {
         let it = &self.items[i];
         match it.kind {
             Kind::Launchpad => shell::press(&[VK_LWIN]),
+            Kind::Controls if self.cfg.controls_icon == ControlsIcon::Gear => shell::open("ms-settings:", ""),
             Kind::Controls => shell::press(&[VK_LWIN, VK_A]),
             Kind::Calendar if win11 => shell::press(&[VK_LWIN, VK_N]),
             Kind::Calendar => shell::press(&[VK_LWIN, VK_MENU, VK_D]),
@@ -1963,7 +2190,7 @@ impl Dock {
                 if self.open.is_some() {
                     self.close_panel();
                 } else {
-                    let _ = self.open_forecast(i);
+                    let _ = self.open_forecast(Some(i));
                 }
             }
             Kind::Bin => shell::open(shell::BIN, ""),
@@ -2069,6 +2296,10 @@ impl Dock {
             } else {
                 item("Keep in Dock", Action::Keep)
             });
+            if self.cfg.menu_bar {
+                let on = self.on_bar(it).is_some();
+                list.push(item(if on { "Remove from Menu Bar" } else { "Add to Menu Bar" }, Action::ToggleBar));
+            }
         }
         if self.file_of(it).is_some() {
             list.push(item("Show in File Explorer", Action::Reveal));
@@ -2157,6 +2388,16 @@ impl Dock {
                 self.group_pins();
                 self.save_pins();
             }
+            (Action::ToggleBar, Some(i)) => match (self.on_bar(&self.items[i]), self.items[i].launch.clone()) {
+                (Some(n), _) => self.change(|c| drop((n < c.bar_pins.len()).then(|| c.bar_pins.remove(n)))),
+                (None, Some(l)) => {
+                    let pin = Pin { name: self.items[i].name.clone(), ..l };
+                    self.change(|c| c.bar_pins.push(pin));
+                }
+                _ => {}
+            },
+            (Action::OpenBarPin(n), _) => self.open_bar_app(n),
+            (Action::OffBar(n), _) => self.change(|c| drop((n < c.bar_pins.len()).then(|| c.bar_pins.remove(n)))),
             (Action::Reveal, Some(i)) => {
                 if let Some(f) = self.file_of(&self.items[i]) {
                     shell::show_in_explorer(&f);
@@ -2242,11 +2483,21 @@ impl Dock {
             taskbar::conceal();
         }
 
+        // Windows doesn't announce every window, or does so before it shows.
+        let front = wins::foreground();
+        let known = |h: isize| self.items.iter().any(|i| i.wins.iter().any(|w| w.hwnd == h));
+        if front.0 as isize != self.looked_for && wins::listed(front) && !known(front.0 as isize) {
+            self.looked_for = front.0 as isize;
+            note!("{} was missing", wins::class(front));
+            post(MSG_REFRESH);
+        }
+
         let full = wins::foreground_is_fullscreen(self.monitor);
         if full != self.fullscreen {
             self.fullscreen = full;
             self.dirty = true;
         }
+        self.mind_edge();
         self.dirty |= self.label.is_some() || self.island.ticks();
         self.sync_bar()?;
         if self.seconds % 10 == 2 {
@@ -2315,7 +2566,7 @@ impl Dock {
 
     fn check_glass(&mut self) -> Result<()> {
         let still = self.slide == 0.0 && self.amount == 0.0 && !self.dirty && self.press.is_none();
-        if self.glass.is_some() || !self.palette.blur || self.palette.look != Background::Frosted || !still {
+        if self.glass.is_some() || !self.palette.blur || self.palette.look != Background::Frosted || self.palette.mirrored || !still {
             return Ok(());
         }
         // The strip of glass above the icons.
@@ -2336,6 +2587,7 @@ impl Dock {
     fn report(&self) {
         let mut out = vec![format!("Dock {}, Windows build {}, {}", env!("CARGO_PKG_VERSION"), windows_build(), std::env::consts::ARCH)];
         out.push(format!("{} frames, {:.1} ms each, {:?}", self.pace.0, self.pace.1 * 1000.0 / self.pace.0.max(1) as f32, self.palette.look));
+        out.push(format!("front: {}, fullscreen {}, edge blocked {}, slide {:.2}", wins::class(wins::foreground()), self.fullscreen, self.blocked, self.slide));
         out.push("\r\nICONS".into());
         for it in self.items.iter().filter(|i| i.kind == Kind::App) {
             let l = it.launch.clone().unwrap_or_default();
@@ -2348,7 +2600,8 @@ impl Dock {
         if self.cfg.menu_bar {
             out.push(format!("\r\nMENU BAR\r\nfront: {:?}\r\n{:?}", self.front, self.status));
             out.push(format!("island: {}, {:?}", self.island.describe(), self.island.track));
-            let spots = [Spot::Start, Spot::App, Spot::Hidden, Spot::Battery, Spot::Network, Spot::Volume, Spot::Clock];
+            let mut spots = vec![Spot::Start, Spot::App, Spot::Hidden, Spot::Weather, Spot::Search, Spot::Controls, Spot::Battery, Spot::Network, Spot::Volume, Spot::Clock];
+            spots.extend((0..self.bar_apps.len()).map(Spot::Pin));
             out.push(format!("tray: {}", self.tray.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" | ")));
             let places: Vec<_> = spots.iter().filter_map(|&s| self.bar.span(s).map(|(l, r)| format!("{s:?} {l:.0}-{r:.0}"))).collect();
             out.push(format!("places: {}, white {}", places.join(", "), self.bar_white));
@@ -2427,6 +2680,7 @@ unsafe extern "system" fn bar_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_MOUSELEAVE => {
             with(|d| {
                 d.bar_over = None;
+                d.dirty = true;
                 d.sync_bar()
             });
         }
@@ -2471,7 +2725,7 @@ unsafe extern "system" fn bar_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     unsafe {
                         let _ = GetCursorPos(&mut d.cursor);
                     }
-                    d.bar_menu(None)
+                    d.bar_menu(d.bar.at(x).filter(|s| matches!(s, Spot::Pin(_))))
                 });
             }
         }
@@ -2642,7 +2896,10 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             TIMER_REFRESH => {
                 let _ = KillTimer(Some(h), TIMER_REFRESH);
                 REFRESHING.store(false, Relaxed);
-                with(Dock::refresh);
+                if with(Dock::refresh).is_none() {
+                    // Busy. Nobody else is going to say that there is a new window.
+                    post(MSG_REFRESH);
+                }
             }
             TIMER_BIN => {
                 let _ = KillTimer(Some(h), TIMER_BIN);
@@ -2651,6 +2908,9 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             TIMER_GRACE => {
                 let _ = KillTimer(Some(h), TIMER_GRACE);
                 with(Dock::refresh);
+            }
+            TIMER_EDGE => {
+                with(Dock::feel_edge);
             }
             TIMER_TASKBAR => {
                 let _ = KillTimer(Some(h), TIMER_TASKBAR);
@@ -2889,7 +3149,7 @@ pub fn run(crashes: u32) -> Result<i32> {
         cfg.pins.dedup();
 
         // After crashing twice in a row, do without the riskiest part.
-        let lens = cfg.background == Background::Liquid && crashes < 2 && crate::glass::works();
+        let lens = wants_lens(&cfg) && crashes < 2 && crate::glass::works();
         let mut dock = Dock::new([host, input, canvas, pane, bar, island], cfg, lens)?;
         // Only now that there is something to put in its place.
         taskbar::spawn_guard(crashes);

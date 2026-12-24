@@ -20,6 +20,8 @@ const COLOR_ART: f32 = 0.74;
 pub enum Style {
     /// Icons as their makers drew them.
     Original,
+    /// Only the logos. A soft shadow keeps them apart from whatever is behind.
+    Bare,
     /// White tiles.
     #[default]
     Light,
@@ -78,6 +80,7 @@ pub enum Own {
     /// The Windows logo alone, in Muelle's greys.
     Logo,
     Controls,
+    Gear,
     Weather(Sky),
 }
 
@@ -134,6 +137,26 @@ impl Own {
                     Pill::new(0.05, 0.615, 0.267, 0.267, 0.1335, WHITE),
                 ],
             ),
+            Own::Gear => {
+                let bar = |long: f32, thick: f32, tilt: f32, c| {
+                    Pill::new((1.0 - long) / 2.0, (1.0 - thick) / 2.0, long, thick, 0.02, c).tilt(tilt)
+                };
+                let disc = |d: f32, c| Pill::new((1.0 - d) / 2.0, (1.0 - d) / 2.0, d, d, d / 2.0, c);
+                let (dark, mid) = ([84, 87, 95], [112, 115, 124]);
+                let turn = std::f32::consts::PI;
+                let mut parts: Vec<Pill> = (0..10).map(|i| bar(1.0, 0.085, turn * i as f32 / 10.0, dark)).collect();
+                parts.push(disc(0.88, dark));
+                parts.push(disc(0.66, dark).alpha(0.0));
+                // Three spokes, each from the middle outwards.
+                for i in 0..3 {
+                    let angle = turn * (2.0 * i as f32 / 3.0 - 0.5);
+                    let (x, y) = (0.5 + 0.18 * angle.cos(), 0.5 + 0.18 * angle.sin());
+                    parts.push(Pill::new(x - 0.18, y - 0.045, 0.36, 0.09, 0.0, mid).tilt(angle));
+                }
+                parts.push(disc(0.26, mid));
+                parts.push(disc(0.11, mid).alpha(0.0));
+                pills(side, &parts)
+            }
             Own::Weather(sky) => pills(side, &sky.art()),
         }
     }
@@ -143,9 +166,20 @@ impl Own {
             Own::Grid | Own::Logo => Plate::WHITE,
             Own::Start => Plate::between([102, 204, 255], [10, 107, 242]),
             Own::Controls => Plate::chosen([0x73, 0x77, 0x83]),
+            Own::Gear => Plate::between([236, 237, 240], [196, 199, 206]),
             Own::Weather(Sky::Moon | Sky::MoonCloud) => Plate::between([54, 105, 174], [28, 53, 112]),
             Own::Weather(Sky::Sun | Sky::SunCloud | Sky::Unknown) => Plate::between([81, 174, 233], [39, 112, 211]),
             Own::Weather(_) => Plate::between([124, 153, 184], [76, 104, 142]),
+        }
+    }
+
+    /// White art needs a colour of its own once its tile is gone.
+    fn ink(self) -> Option<[u8; 3]> {
+        match self {
+            Own::Start => Some([38, 142, 248]),
+            Own::Controls => Some([150, 154, 166]),
+            Own::Gear => Some([150, 154, 166]),
+            _ => None,
         }
     }
 
@@ -154,6 +188,7 @@ impl Own {
         match self {
             Own::Grid | Own::Controls => (0.6, 0.0),
             Own::Start => (0.46, 0.0),
+            Own::Gear => (0.78, 0.0),
             Own::Logo => (0.74, 0.0),
             // The temperature goes underneath.
             Own::Weather(_) => (0.56, 0.13),
@@ -274,8 +309,15 @@ pub fn icon(image: &Image, side: u32, look: Look, choice: Choice) -> Image {
         return Image { width: side, height: side, data: vec![0; (side * side * 4) as usize] };
     };
     let own_plate = matches!(choice, Choice::Color(_));
+    if look.style == Style::Bare && !own_plate {
+        let lifted = glyph.tiled.then(|| lift(image, &glyph)).flatten();
+        return shaded(match lifted.as_ref().and_then(|i| Some((i, Glyph::measure(i)?))) {
+            Some((i, g)) => bare(i, &g, side, look.scale, (0.84, 0.0)),
+            None => bare(image, &glyph, side, look.scale, (0.94, 0.0)),
+        });
+    }
     if choice == Choice::None || (look.style == Style::Original && !own_plate) {
-        return bare(image, &glyph, side, look.scale);
+        return bare(image, &glyph, side, look.scale, (1.0, 0.0));
     }
     let plate = match (choice, look.style) {
         (Choice::Color(c), _) => Plate::chosen(c),
@@ -297,13 +339,38 @@ pub fn own(own: Own, side: u32, look: Look, choice: Choice) -> (Image, bool) {
     let mut image = own.art(256);
     // The logo is meant to stand alone.
     let choice = if own == Own::Logo && choice == Choice::Auto { Choice::None } else { choice };
+    let glyph = Glyph { bounds: [0, 0, 256, 256], tiled: false, single: None, pale: false, edge: [0; 3] };
+    if look.style == Style::Bare && !matches!(choice, Choice::Color(_)) {
+        if let Some(ink) = own.ink() {
+            for p in image.data.chunks_exact_mut(4) {
+                let a = p[3] as f32 / 255.0;
+                (p[0], p[1], p[2]) = ((ink[2] as f32 * a) as u8, (ink[1] as f32 * a) as u8, (ink[0] as f32 * a) as u8);
+            }
+        }
+        let place = match own {
+            Own::Weather(_) => (0.74, 0.14),
+            Own::Logo => (1.0, 0.0),
+            Own::Gear => (0.94, 0.0),
+            _ => (0.8, 0.0),
+        };
+        return (shaded(bare(&image, &glyph, side, look.scale, place)), true);
+    }
     if matches!(look.style, Style::Tinted(_)) && choice != Choice::None {
         // Shades of one colour would only muddy the picture.
         image.data.chunks_exact_mut(4).for_each(|p| (p[0], p[1], p[2]) = (p[3], p[3], p[3]));
     }
-    let glyph = Glyph { bounds: [0, 0, 256, 256], tiled: false, single: None, pale: false, edge: [0; 3] };
+    if own == Own::Gear && look.style == Style::Dark && choice == Choice::Auto {
+        // Dark on dark otherwise.
+        for v in image.data.chunks_exact_mut(4).flat_map(|p| &mut p[..3]) {
+            *v = (*v as u32 * 2).min(255) as u8;
+        }
+        for p in image.data.chunks_exact_mut(4) {
+            let a = p[3];
+            p[..3].iter_mut().for_each(|v| *v = (*v).min(a));
+        }
+    }
     if choice == Choice::None {
-        return (bare(&image, &glyph, side, look.scale), false);
+        return (bare(&image, &glyph, side, look.scale, (1.0, 0.0)), false);
     }
     let (plate, style) = own_plate(look.style, choice, own.plate());
     let light = matches!(style, Style::Tinted(_)) || !plate.light();
@@ -324,17 +391,19 @@ fn own_plate(style: Style, choice: Choice, normal: Plate) -> (Plate, Style) {
 pub fn blank(side: u32, look: Look, choice: Choice) -> (Image, bool) {
     let (plate, style) = own_plate(look.style, choice, Plate::WHITE);
     let size = side as f32;
-    if choice == Choice::None {
-        return (Image { width: side, height: side, data: vec![0; (side * side * 4) as usize] }, false);
+    let bare = look.style == Style::Bare && !matches!(choice, Choice::Color(_));
+    if choice == Choice::None || bare {
+        return (Image { width: side, height: side, data: vec![0; (side * side * 4) as usize] }, bare);
     }
     let glass = matches!(style, Style::Tinted(_));
     let shape = Tile::new(size, size * tile_share(look.scale));
     (paint(side, shape, plate, None, true, glass), glass || !plate.light())
 }
 
-/// The icon alone, filling the space its tile would have had.
-fn bare(image: &Image, glyph: &Glyph, side: u32, scale: u32) -> Image {
-    let space = side as f32 * tile_share(scale);
+/// The icon alone, filling its share of the space its tile would have had.
+fn bare(image: &Image, glyph: &Glyph, side: u32, scale: u32, (share, rise): (f32, f32)) -> Image {
+    let tile = side as f32 * tile_share(scale);
+    let space = tile * share;
     let [left, top, right, bottom] = glyph.bounds;
     let (w, h) = ((right - left) as f32, (bottom - top) as f32);
     let k = space / w.max(h);
@@ -345,7 +414,7 @@ fn bare(image: &Image, glyph: &Glyph, side: u32, scale: u32) -> Image {
         width,
         height,
         left: (side as i64 - width as i64) / 2,
-        top: (side as i64 - height as i64) / 2,
+        top: (side as i64 - height as i64) / 2 - (tile * rise).round() as i64,
     };
     let mut data = vec![0u8; (side * side * 4) as usize];
     for (i, out) in data.chunks_exact_mut(4).enumerate() {
@@ -391,6 +460,65 @@ fn compose(
         top: (side as i64 - height as i64) / 2 - (tile * rise).round() as i64,
     };
     paint(side, Tile::new(size, tile), plate, Some(&art), true, matches!(style, Style::Tinted(_)))
+}
+
+/// What is drawn on an icon that is a flat square, without the square. White
+/// takes the square's colour along, or nothing would be left to tell it by.
+fn lift(image: &Image, glyph: &Glyph) -> Option<Image> {
+    let [left, top, right, bottom] = glyph.bounds;
+    let (width, height) = (right - left, bottom - top);
+    let mut pixels = resize(image, glyph, width as usize, height as usize);
+    let back = background(&pixels, width as usize)?;
+    let colourful = saturation(back) > 0.3;
+    repaint(&mut pixels, |colour, alpha| {
+        let part = drawn(colour, back);
+        let own: [f32; 3] =
+            std::array::from_fn(|i| ((colour[i] - back[i] * (1.0 - part)) / part.max(0.25)).clamp(0.0, 1.0));
+        let white = saturation(own) < 0.18 && luma(own) > 0.65;
+        (if colourful && white { back } else { own }, alpha * part)
+    });
+    let data = pixels.iter().flat_map(|&[r, g, b, a]| [b, g, r, a].map(to_byte)).collect();
+    Some(Image { width, height, data })
+}
+
+/// Lays a soft shadow under a picture, a little lower than the picture itself.
+/// A dark one gets a glow, or it would be lost on a dark dock.
+fn shaded(mut image: Image) -> Image {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let reach = (w / 36).max(1);
+    let mut shadow: Vec<f32> = image.data.chunks_exact(4).map(|p| p[3] as f32).collect();
+    // Averaging twice each way is as good as round.
+    for _ in 0..2 {
+        for along in [true, false] {
+            let (lines, long) = if along { (h, w) } else { (w, h) };
+            let at = |line: usize, i: usize| if along { line * w + i } else { i * w + line };
+            for line in 0..lines {
+                let old: Vec<f32> = (0..long).map(|i| shadow[at(line, i)]).collect();
+                let mut sum: f32 = old[..reach.min(long)].iter().sum();
+                for i in 0..long {
+                    sum += old.get(i + reach).unwrap_or(&0.0);
+                    shadow[at(line, i)] = sum / (reach * 2 + 1) as f32;
+                    sum -= if i >= reach { old[i - reach] } else { 0.0 };
+                }
+            }
+        }
+    }
+    let (seen, light) = image.data.chunks_exact(4).filter(|p| p[3] > 128).fold((0.0, 0.0), |(n, sum), p| {
+        (n + 1.0, sum + luma([p[2], p[1], p[0]].map(|c| f32::from(c) / f32::from(p[3]))))
+    });
+    let dark = light < seen * 0.16;
+    let drop = if dark { 0 } else { (h / 90).max(1) };
+    for y in 0..h {
+        for x in 0..w {
+            let p = &mut image.data[(y * w + x) * 4..][..4];
+            let under = if y >= drop { shadow[(y - drop) * w + x] } else { 0.0 } * if dark { 0.75 } else { 0.5 };
+            let under = under * (1.0 - p[3] as f32 / 255.0);
+            for v in p.iter_mut().skip(if dark { 0 } else { 3 }) {
+                *v = (*v as f32 + under).round().min(255.0) as u8;
+            }
+        }
+    }
+    image
 }
 
 /// Below this opacity a pixel is a shadow or a glow, not the art's outline.
@@ -1146,6 +1274,23 @@ mod tests {
     }
 
     #[test]
+    fn logos_only_lifts_them_off_flat_squares() {
+        let look = Look { style: Style::Bare, scale: 100 };
+        let cross = |back: [u8; 3], ink: [u8; 3]| {
+            let i = image(100, move |x, y| Some(if (42..58).contains(&x) || (42..58).contains(&y) { if (20..80).contains(&x) && (20..80).contains(&y) { ink } else { back } } else { back }));
+            let i = icon(&i, 120, look, Choice::Auto);
+            (at(&i, 60, 60), at(&i, 30, 30)[3])
+        };
+        let (ink, corner) = cross([60, 60, 60], [255, 255, 255]);
+        assert!(ink[0] > 240 && corner < 60, "white on grey stays white: {ink:?} {corner}");
+        let (ink, corner) = cross([0, 99, 177], [255, 255, 255]);
+        assert!(ink[2] > 150 && ink[0] < 40 && corner < 60, "white on blue turns blue: {ink:?} {corner}");
+        // Nothing to lift when the picture fills its square.
+        let full = icon(&image(100, |x, y| Some([(x * 2) as u8, (y * 2) as u8, 90])), 120, look, Choice::Auto);
+        assert_eq!(at(&full, 20, 20)[3], 255);
+    }
+
+    #[test]
     fn a_square_with_something_on_top_keeps_it() {
         let bag = image(100, |x, y| (y >= 20 || ((30..35).contains(&x) || (65..70).contains(&x) || y < 5 && (30..70).contains(&x))).then_some([10, 60, 120]));
         let i = icon(&bag, 120, LIGHT, Choice::Auto);
@@ -1190,6 +1335,9 @@ mod tests {
         assert!(at(&see(Own::Controls, Style::Original, Choice::Auto).0, 16, 60)[0] < 140);
         assert_eq!(at(&see(Own::Controls, Style::Light, Choice::None).0, 11, 11)[3], 0);
         assert!(see(Own::Start, Style::Light, Choice::Auto).1);
+        // The gear's rim shows on a light tile and on a dark one.
+        let rim = |style| at(&see(Own::Gear, style, Choice::Auto).0, 60, 26)[0];
+        assert!(rim(Style::Light) < 110 && rim(Style::Dark) > 140, "{} {}", rim(Style::Light), rim(Style::Dark));
         assert_eq!(at(&see(Own::Logo, Style::Dark, Choice::Auto).0, 60, 60)[3], 0, "gap between the panes");
         let look = |style| Look { style, scale: 100 };
         assert!(!blank(120, look(Style::Light), Choice::Auto).1);

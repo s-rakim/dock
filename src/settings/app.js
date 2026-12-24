@@ -4,7 +4,7 @@ const send = (cmd, more) => host.postMessage(JSON.stringify({ cmd, ...more }));
 const $ = (q, from = document) => from.querySelector(q);
 
 /** Everything the dock told us. */
-const state = { config: null, accent: "#0a84ff", login: false, fahrenheit: false, icons: [], images: new Map() };
+const state = { config: null, accent: "#0a84ff", login: false, fahrenheit: false, on_bar: [], icons: [], images: new Map() };
 let page = "icons", chosen = null, problem = "", armed = 0;
 /** The city search: nothing yet, "…" while looking, a list, or what went wrong. */
 let cities = null;
@@ -46,7 +46,7 @@ function pic(image) {
   canvas.getContext("2d").putImageData(new ImageData(image.pixels, image.side), 0, 0);
   box.append(canvas);
   // Writing goes where the dock puts it: shares of the tile, a tenth in from the edge.
-  for (const t of image.text) box.append(h("b", { style: `top:${(t.y + 0.1) / 1.2 * 100}%;font-size:${t.size / 1.2 * 100}cqw;font-weight:${t.weight};color:${t.ink}` }, t.text));
+  for (const t of image.text) box.append(h("b", { style: `top:${(t.y + 0.1) / 1.2 * 100}%;font-size:${t.size / 1.2 * 100}cqw;font-weight:${t.weight};color:${t.ink}${t.halo ? ";text-shadow:0 .02em .08em rgba(0,0,0,.55)" : ""}` }, t.text));
   return box;
 }
 
@@ -170,15 +170,17 @@ const views = {
     const count = Object.keys(c.icon).filter(changed).length;
     return [
       card("Style",
-        choices("All icons", c.icon_style, [["original", "Original"], ["light", "Light"], ["vivid", "Vivid"], ["dark", "Dark"], ["tinted", "Tinted"]]
+        choices("All icons", c.icon_style, [["original", "Original"], ["logos", "Logos Only"], ["light", "Light"], ["vivid", "Vivid"], ["dark", "Dark"], ["tinted", "Tinted"]]
           .map(([id, name]) => [id, name, sample(`${id}:0`, `${id}:1`)]), (icon_style) => { set({ icon_style }); render(); }),
         sub(c.icon_style === "tinted", row("Tint", null, swatches(c.tint, { "": "Windows accent" }, (tint) => { set({ tint }); render(); }))),
         row("Tile size", null,
           slider("Tile size", c.tile_scale, 75, 125, "%", (tile_scale) => set({ tile_scale }, true)))),
-      card("Start and File Explorer",
+      card("Start, File Explorer and Settings",
         h("div.pair", {},
           choices("Start", c.start_icon, [["tile", "Tile"], ["logo", "Logo"], ["grid", "Grid"]].map(([id, name]) => [id, name, sample(`start:${id}`)]), (start_icon) => { set({ start_icon }); }),
-          state.images.has("explorer:true") && choices("File Explorer", String(c.finder), [["false", "Windows"], ["true", "Finder"]].map(([id, name]) => [id, name, sample(`explorer:${id}`)]), (v) => set({ finder: v === "true" })))),
+          state.images.has("explorer:true") && choices("File Explorer", String(c.finder), [["false", "Windows"], ["true", "Finder"]].map(([id, name]) => [id, name, sample(`explorer:${id}`)]), (v) => set({ finder: v === "true" }))),
+        choices("Settings", c.controls_icon, [["gear", "Gear"], ["switches", "Control Center"]].map(([id, name]) => [id, name, sample(`controls:${id}`)]), (controls_icon) => { set({ controls_icon }); render(); }),
+        row(c.controls_icon === "gear" ? "Opens Windows Settings." : "Opens Quick Settings, or the Action Center on Windows 10.")),
       card("One by one",
         h("div.icons", {}, state.icons.map((i) => {
           const b = h("button.icon", { "aria-pressed": String(i.key === chosen), "data-changed": changed(i.key), title: i.name,
@@ -196,7 +198,7 @@ const views = {
   },
 
   dock(c) {
-    const own = [["launchpad", "Start", "launchpad"], ["control_center", "Control Center", "control-center"], ["weather", "Weather", "weather"], ["calendar", "Calendar", "calendar"], ["recycle_bin", "Recycle Bin", "recycle-bin"]];
+    const own = [["launchpad", "Start", "launchpad"], ["control_center", c.controls_icon === "gear" ? "Settings" : "Control Center", "control-center"], ["weather", "Weather", "weather"], ["calendar", "Calendar", "calendar"], ["recycle_bin", "Recycle Bin", "recycle-bin"]];
     return [
       card("Appearance",
         choices("Theme", c.theme, [
@@ -241,8 +243,16 @@ const views = {
       c.menu_bar && card("On the bar",
         part("bar_app", "The app you are in", "With its menu."),
         part("bar_hidden", "Hidden apps", "Those that live next to the clock on a taskbar."),
-        part("bar_status", "Wi-Fi, sound and battery", "Click for Quick Settings."),
+        part("bar_weather", "Weather", c.place ? "Click for the forecast." : "Choose a place under Weather first."),
+        part("bar_search", "Search", "Opens Windows Search."),
+        part("bar_controls", "Control Center", "Opens Quick Settings, or the Action Center on Windows 10."),
+        part("bar_status", "Wi-Fi, sound and battery", "Click one to change it."),
         part("bar_clock", "Date and time", "Click for notifications and the calendar.")),
+      c.menu_bar && state.icons.some((i) => i.app) && card("Your apps",
+        h("div.icons", {}, state.icons.filter((i) => i.app).map((i) => h("button.icon", {
+          "aria-pressed": String(state.on_bar.includes(i.key)), title: i.name, onclick: () => send("bar-pin", { key: i.key }),
+        }, picOf(i.key), h("span", {}, c.icon[i.key]?.name || i.name)))),
+        row("Click an app to put it on the bar, or take it off.", "On the dock, right-click it instead.")),
     ];
   },
 
@@ -251,7 +261,9 @@ const views = {
       ["never", "Stays in view", screen({}, h("span.win"), mini())],
       ["smart", "Makes way for windows", screen({}, h("span.win.low"), mini({ "data-away": true }))],
       ["always", "Hides until you need it", screen({}, h("span.win"), mini({ "data-away": true }))],
-    ], (hiding) => set({ hiding }))),
+    ], (hiding) => set({ hiding })),
+      row("Over fullscreen apps", "Push the pointer against the bottom edge for a moment, and the dock comes up there too.",
+        toggle("Over fullscreen apps", c.over_fullscreen, (over_fullscreen) => set({ over_fullscreen })))),
     card("Previews", choices("Rest the pointer on an app to see its windows", c.previews, [
       ["always", "Every app", screen({}, peek(1), mini())],
       ["several", "Only with several windows", screen({}, peek(3), mini())],
@@ -347,7 +359,7 @@ function render() {
 host.addEventListener("message", ({ data: m }) => {
   if (m.type === "state") {
     // What is being dragged right now is newer than what was just saved.
-    Object.assign(state, { config: { ...m.config, ...waiting }, accent: m.accent, login: m.login, fahrenheit: m.fahrenheit, version: m.version });
+    Object.assign(state, { config: { ...m.config, ...waiting }, accent: m.accent, login: m.login, fahrenheit: m.fahrenheit, version: m.version, on_bar: m.on_bar ?? [] });
     $("#version").textContent = m.version;
     document.documentElement.classList.toggle("solid", m.solid);
     if (!document.activeElement?.matches("input:active, .text")) render();

@@ -46,7 +46,7 @@ pub fn title(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-fn listed(h: HWND) -> bool {
+pub fn listed(h: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() {
             return false;

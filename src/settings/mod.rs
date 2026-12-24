@@ -5,7 +5,7 @@
 use crate::{
     apps,
     art::{self, Art, Painted},
-    config::{self, Config, Icon, Place},
+    config::{self, Config, Icon, Pin, Place},
     dock,
     ident::{self, Ident},
     net,
@@ -68,6 +68,8 @@ struct Entry {
     key: String,
     name: String,
     art: Art,
+    /// How to start it, if it is an app.
+    pin: Option<Pin>,
 }
 
 /// What background threads found out.
@@ -150,22 +152,24 @@ fn to_json(key: &str, p: &Painted) -> Value {
     let text: Vec<Value> = p
         .text
         .iter()
-        .map(|t| json!({ "text": t.text, "size": t.size, "weight": t.weight, "y": t.y, "ink": hex(t.ink) }))
+        .map(|t| json!({ "text": t.text, "size": t.size, "weight": t.weight, "y": t.y, "ink": hex(t.ink), "halo": t.halo }))
         .collect();
     json!({ "key": key, "side": p.image.width, "data": BASE64_STANDARD.encode(rgba), "text": text })
 }
 
 /// Everything that is on the dock, or would be if it were switched on.
 fn survey(cfg: &Config) -> Vec<Entry> {
-    let start = Entry { key: config::LAUNCHPAD.into(), name: "Start".into(), art: Art::Own(Own::Start) };
+    let start = Entry { key: config::LAUNCHPAD.into(), name: "Start".into(), art: Art::Own(Own::Start), pin: None };
     let mut list = vec![start];
     let mut known: Vec<Ident> = vec![];
-    for pin in &cfg.pins {
+    // Those only on the menu bar come after those on the dock.
+    let on_bar = cfg.bar_pins.iter().filter(|b| !cfg.pins.iter().any(|p| shell::key_of(p) == shell::key_of(b)));
+    for pin in cfg.pins.iter().chain(on_bar) {
         let id = shell::identify(pin);
         let key = id.key().map_or_else(|| pin.target.to_lowercase(), str::to_owned);
         let target = apps::mend(pin).map_or_else(|| pin.target.clone(), |p| p.target);
         if let Some(image) = shell::icon(&target).or_else(shell::generic_icon) {
-            list.push(Entry { key, name: pin.name.clone(), art: Art::App(image) });
+            list.push(Entry { key, name: pin.name.clone(), art: Art::App(image), pin: Some(pin.clone()) });
         }
         known.push(id);
     }
@@ -178,16 +182,17 @@ fn survey(cfg: &Config) -> Vec<Entry> {
         }
         known.push(win.ident.clone());
         if let (launch, Some(image)) = shell::describe(&win) {
-            list.push(Entry { key, name: launch.map_or(win.title, |l| l.name), art: Art::App(image) });
+            let name = launch.as_ref().map_or(win.title, |l| l.name.clone());
+            list.push(Entry { key, name, art: Art::App(image), pin: launch });
         }
     }
     let (month, day) = dock::today();
-    list.push(Entry { key: config::CONTROLS.into(), name: "Control Center".into(), art: Art::Own(Own::Controls) });
+    list.push(Entry { key: config::CONTROLS.into(), name: cfg.controls_icon.name().into(), art: Art::Own(Own::Gear), pin: None });
     let sunny = Art::Weather { sky: Sky::SunCloud, degrees: "18°".into() };
-    list.push(Entry { key: config::WEATHER.into(), name: "Weather".into(), art: sunny });
-    list.push(Entry { key: config::CALENDAR.into(), name: "Calendar".into(), art: Art::Calendar { month, day } });
+    list.push(Entry { key: config::WEATHER.into(), name: "Weather".into(), art: sunny, pin: None });
+    list.push(Entry { key: config::CALENDAR.into(), name: "Calendar".into(), art: Art::Calendar { month, day }, pin: None });
     if let Some(bin) = shell::icon(shell::BIN) {
-        list.push(Entry { key: config::BIN.into(), name: "Recycle Bin".into(), art: Art::Bin(bin) });
+        list.push(Entry { key: config::BIN.into(), name: "Recycle Bin".into(), art: Art::Bin(bin), pin: None });
     }
     list
 }
@@ -236,6 +241,7 @@ impl Settings {
         let mut c = serde_json::to_value(&self.cfg).unwrap_or_default();
         if let Some(c) = c.as_object_mut() {
             c.remove("pin");
+            c.remove("bar_pin");
         }
         self.send(json!({
             "type": "state",
@@ -245,11 +251,12 @@ impl Settings {
             "login": setup::opens_at_login(),
             "version": env!("CARGO_PKG_VERSION"),
             "solid": self.solid,
+            "on_bar": self.cfg.bar_pins.iter().map(shell::key_of).collect::<Vec<_>>(),
         }));
     }
 
     fn send_icons(&mut self) {
-        let list: Vec<Value> = self.entries.iter().map(|e| json!({ "key": e.key, "name": e.name })).collect();
+        let list: Vec<Value> = self.entries.iter().map(|e| json!({ "key": e.key, "name": e.name, "app": e.pin.is_some() })).collect();
         self.send(json!({ "type": "icons", "list": list }));
         self.send_images();
         if let Some(key) = self.show.take() {
@@ -278,6 +285,10 @@ impl Settings {
             config::StartIcon::Logo => Own::Logo,
             config::StartIcon::Grid => Own::Grid,
         });
+        let controls = Art::Own(match self.cfg.controls_icon {
+            config::ControlsIcon::Gear => Own::Gear,
+            config::ControlsIcon::Switches => Own::Controls,
+        });
 
         type Job<'a> = (String, &'a Art, Option<&'a Image>, u32, Look, Choice);
         let mut jobs: Vec<Job> = self
@@ -285,7 +296,11 @@ impl Settings {
             .iter()
             .map(|e| {
                 let picture = self.pictures.get(self.cfg.picture(&e.key)).and_then(Option::as_ref);
-                let art = if e.key == config::LAUNCHPAD { &start } else { &e.art };
+                let art = match e.key.as_str() {
+                    config::LAUNCHPAD => &start,
+                    config::CONTROLS => &controls,
+                    _ => &e.art,
+                };
                 (e.key.clone(), art, picture, large, look, self.cfg.choice(&e.key))
             })
             .collect();
@@ -295,6 +310,7 @@ impl Settings {
         let tint = tiles::hex(&self.cfg.tint).unwrap_or(accent);
         let styles = [
             ("original", Style::Original),
+            ("logos", Style::Bare),
             ("light", Style::Light),
             ("vivid", Style::Vivid),
             ("dark", Style::Dark),
@@ -305,8 +321,9 @@ impl Settings {
                 jobs.push((format!("{name}:{n}"), &e.art, None, small, Look { style, scale: 100 }, Choice::Auto));
             }
         }
-        let starts = [Art::Own(Own::Start), Art::Own(Own::Logo), Art::Own(Own::Grid)];
-        for (name, art) in ["start:tile", "start:logo", "start:grid"].iter().zip(&starts) {
+        let own = [Own::Start, Own::Logo, Own::Grid, Own::Gear, Own::Controls].map(Art::Own);
+        let names = ["start:tile", "start:logo", "start:grid", "controls:gear", "controls:switches"];
+        for (name, art) in names.iter().zip(&own) {
             jobs.push((name.to_string(), art, None, small, look, Choice::Auto));
         }
         if let Some(e) = self.entries.iter().find(|e| e.key == config::EXPLORER) {
@@ -384,7 +401,7 @@ impl Settings {
             }
             "set" => {
                 let patch: Map<String, Value> = m["patch"].as_object().cloned().unwrap_or_default();
-                let on_icons = ["icon_style", "tint", "tile_scale", "start_icon", "finder"];
+                let on_icons = ["icon_style", "tint", "tile_scale", "start_icon", "controls_icon", "finder"];
                 let repaint = patch.keys().any(|k| on_icons.contains(&k.as_str()));
                 self.change(|c| {
                     if let Ok(new) = c.patched(patch) {
@@ -415,6 +432,17 @@ impl Settings {
                     self.send(json!({ "type": "problem", "text": "That picture couldn't be used." }));
                 }
             }
+            "bar-pin" => {
+                let app = self.entries.iter().find(|e| e.key == key).and_then(|e| Some(Pin { name: e.name.clone(), ..e.pin.clone()? }));
+                self.change(|c| {
+                    let had = c.bar_pins.len();
+                    c.bar_pins.retain(|p| shell::key_of(p) != key);
+                    if let Some(pin) = app.filter(|_| c.bar_pins.len() == had) {
+                        c.bar_pins.push(pin);
+                    }
+                });
+                self.send_state();
+            }
             "icon-reset" => {
                 self.change(|c| {
                     c.icons.remove(&key);
@@ -431,6 +459,7 @@ impl Settings {
                 self.change(|c| {
                     *c = Config {
                         pins: std::mem::take(&mut c.pins),
+                        bar_pins: std::mem::take(&mut c.bar_pins),
                         // Or what was taken off the dock would be back.
                         taskbar: std::mem::take(&mut c.taskbar),
                         place: c.place.take(),

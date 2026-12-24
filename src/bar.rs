@@ -2,8 +2,12 @@
 //! right end of a taskbar is for.
 
 use crate::{
+    config::Pin,
+    pixels::Image,
     render::{self, rect, rgba, rounded, Renderer},
     status::{Battery, Network, Status, Volume},
+    symbols,
+    tiles::{self, Sky},
     tray,
 };
 use windows::{
@@ -43,6 +47,11 @@ pub enum Spot {
     Hidden,
     /// A tray icon, by its place among them.
     Tray(usize),
+    /// An app the user put there.
+    Pin(usize),
+    Weather,
+    Search,
+    Controls,
     Battery,
     Network,
     Volume,
@@ -63,8 +72,24 @@ pub struct Look {
     pub clock: String,
     pub hidden: bool,
     pub tray: Vec<u64>,
+    /// The apps on it, and how often their icons have changed.
+    pub pins: Vec<(String, u32)>,
+    /// The sky, and the temperature if it is known.
+    pub weather: Option<(Sky, String)>,
+    pub search: bool,
+    pub controls: bool,
     pub status: Option<Status>,
     pub over: Option<Spot>,
+}
+
+/// An app on the bar.
+pub struct App {
+    pub pin: Pin,
+    pub key: String,
+    /// Where its picture comes from, if not from the app.
+    pub path: String,
+    pub face: Option<Image>,
+    pub version: u32,
 }
 
 pub struct Bar {
@@ -73,20 +98,6 @@ pub struct Bar {
     face: SpriteVisual,
     spots: Vec<(Spot, f32, f32)>,
     _target: DesktopWindowTarget,
-}
-
-fn network_glyph(n: Network) -> (&'static str, f32) {
-    match n {
-        Network::Offline => ("\u{F384}", 0.75),
-        Network::Airplane => ("\u{E709}", 1.0),
-        Network::Cable => ("\u{E839}", 1.0),
-        // Connected to something that leads nowhere: there, but faint.
-        Network::Wifi { online: false, .. } => ("\u{E701}", 0.45),
-        Network::Wifi { bars: 1, .. } => ("\u{E872}", 1.0),
-        Network::Wifi { bars: 2, .. } => ("\u{E873}", 1.0),
-        Network::Wifi { bars: 3, .. } => ("\u{E874}", 1.0),
-        Network::Wifi { .. } => ("\u{E701}", 1.0),
-    }
 }
 
 pub fn volume_glyph(v: Volume) -> &'static str {
@@ -137,7 +148,7 @@ impl Bar {
         self.spots.iter().find(|s| s.0 == spot).map(|s| (s.1, s.2))
     }
 
-    pub fn draw(&mut self, gfx: &Renderer, look: Look, tray: &[tray::Icon]) -> Result<()> {
+    pub fn draw(&mut self, gfx: &Renderer, look: Look, tray: &[tray::Icon], apps: &[App]) -> Result<()> {
         if self.shown.as_ref() == Some(&look) {
             return Ok(());
         }
@@ -153,13 +164,21 @@ impl Bar {
             spots.push((Spot::App, x, x + w + pad * 2.0));
         }
         // From the right.
-        let mut x = look.width - edge;
+        let x = std::cell::Cell::new(look.width - edge);
+        let mut right = vec![];
         let mut put = |spot, w: f32| {
-            spots.push((spot, x - w - pad * 2.0, x));
-            x -= w + pad * 2.0;
+            let end = x.get();
+            x.set(end - w - pad * 2.0);
+            right.push((spot, x.get(), end));
         };
         if !look.clock.is_empty() {
             put(Spot::Clock, gfx.width(&look.clock, text, 500)?);
+        }
+        if look.controls {
+            put(Spot::Controls, icon);
+        }
+        if look.search {
+            put(Spot::Search, icon);
         }
         let percent = |b: &Battery| format!("{}%", b.percent);
         if let Some(s) = &look.status {
@@ -171,12 +190,24 @@ impl Bar {
                 put(Spot::Battery, gfx.width(&percent(b), text * 0.92, 500)? + 5.0 * k + 26.0 * k);
             }
         }
+        if let Some((_, warmth)) = &look.weather {
+            put(Spot::Weather, icon + if warmth.is_empty() { 0.0 } else { gfx.width(warmth, text, 500)? + 5.0 * k });
+        }
+        // As many as there is room for beside the island.
+        let room = {
+            let rest = look.tray.len() as f32 * (icon + pad * 2.0) + if look.hidden { icon * 0.8 + pad * 2.0 } else { 0.0 };
+            ((x.get() - rest - look.width / 2.0 - 100.0 * k) / (icon * 1.2 + pad * 2.0)).max(0.0) as usize
+        };
+        for i in (0..look.pins.len().min(room)).rev() {
+            put(Spot::Pin(i), icon * 1.2);
+        }
         for i in (0..look.tray.len()).rev() {
             put(Spot::Tray(i), icon);
         }
         if look.hidden {
             put(Spot::Hidden, icon * 0.8);
         }
+        spots.append(&mut right);
 
         let level = if look.white { 255 } else { 0 };
         let brush = gfx.paint(look.width, h, |c| {
@@ -200,6 +231,14 @@ impl Bar {
                     put(below, rgba(0, 0, 0, 0.42 * a))?;
                 }
                 put(r, rgba(level, level, level, 0.94 * a))
+            };
+            // Into a square, in the middle of the bar's height.
+            let draw = |d: symbols::Drawing, x: f32, a: f32| -> Result<()> {
+                let r = rect(x, (h - icon) / 2.0, icon, icon);
+                if look.white {
+                    gfx.symbol(c, d, D2D_RECT_F { top: r.top + k, bottom: r.bottom + k, ..r }, rgba(0, 0, 0, 0.42 * a))?;
+                }
+                gfx.symbol(c, d, r, rgba(level, level, level, 0.94 * a))
             };
             for &(spot, l, r) in &spots {
                 let all = rect(l, 2.0 * k, r - l, h - 4.0 * k);
@@ -228,11 +267,41 @@ impl Bar {
                             unsafe { c.DrawBitmap(&bmp, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
                         }
                     }
-                    Spot::Hidden => write("\u{E70D}", inner, icon * 0.72, 400, true, 1.0)?,
-                    Spot::Network => {
-                        let (glyph, a) = network_glyph(look.status.as_ref().map_or(Network::Offline, |s| s.network));
-                        write(glyph, inner, icon, 400, true, a)?;
+                    Spot::Pin(i) => {
+                        if let Some(face) = apps.get(i).and_then(|a| a.face.as_ref()) {
+                            // The picture has room for a shadow around it.
+                            let side = icon * 1.2 * (1.0 + 2.0 * tiles::MARGIN);
+                            let to = rect((l + r - side) / 2.0, (h - side) / 2.0, side, side);
+                            let bmp = gfx.bitmap(c, face)?;
+                            unsafe { c.DrawBitmap(&bmp, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+                        }
                     }
+                    Spot::Hidden => write("\u{E70D}", inner, icon * 0.72, 400, true, 1.0)?,
+                    Spot::Weather => {
+                        if let Some((sky, warmth)) = &look.weather {
+                            draw(symbols::weather(*sky), inner.left, 1.0)?;
+                            write(warmth, D2D_RECT_F { left: inner.left + icon + 5.0 * k, right: inner.right + pad, ..inner }, text, 500, false, 1.0)?;
+                        }
+                    }
+                    Spot::Search => draw(symbols::SEARCH, inner.left, 1.0)?,
+                    Spot::Controls => draw(symbols::CONTROLS, inner.left, 1.0)?,
+                    Spot::Network => match look.status.as_ref().map_or(Network::Offline, |s| s.network) {
+                        Network::Airplane => write("\u{E709}", inner, icon, 400, true, 1.0)?,
+                        Network::Cable => draw(symbols::CABLE, inner.left, 1.0)?,
+                        n => {
+                            // What isn't there is faint. So is a network that leads nowhere.
+                            let (bars, on) = match n {
+                                Network::Wifi { bars, online } => (bars as usize, if online { 1.0 } else { 0.5 }),
+                                _ => (0, 1.0),
+                            };
+                            for (i, part) in symbols::WIFI.into_iter().enumerate() {
+                                draw(part, inner.left, if i < bars { on } else { 0.3 })?;
+                            }
+                            if bars == 0 {
+                                draw(symbols::NONE, inner.left, 1.0)?;
+                            }
+                        }
+                    },
                     Spot::Volume => {
                         if let Some(v) = look.status.as_ref().and_then(|s| s.volume) {
                             write(volume_glyph(v), inner, icon, 400, true, 1.0)?;

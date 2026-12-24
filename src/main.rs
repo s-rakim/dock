@@ -7,6 +7,7 @@ mod ident;
 mod layout;
 mod pixels;
 mod release;
+mod symbols;
 mod tiles;
 mod weather;
 

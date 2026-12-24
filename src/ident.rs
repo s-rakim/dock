@@ -20,6 +20,21 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Which of the files beside a Store app's logo shows it without a square
+/// behind it, at its biggest. They are called things like
+/// `Logo.targetsize-96_altform-unplated.png`.
+pub fn bare_logo<'a>(logo: &str, files: &'a [String]) -> Option<&'a str> {
+    let stem = file_name(logo).rsplit_once('.')?.0.to_lowercase();
+    let size = |file: &str| {
+        let lower = file.to_lowercase();
+        let marks = lower.strip_suffix(".png")?.strip_prefix(&stem)?.strip_prefix('.')?;
+        let marks: Vec<&str> = marks.split(['_', '.']).collect();
+        let plain = marks.contains(&"altform-unplated") && !marks.iter().any(|m| m.starts_with("contrast-"));
+        marks.iter().find_map(|m| m.strip_prefix("targetsize-")?.parse::<u32>().ok()).filter(|_| plain)
+    };
+    files.iter().filter_map(|f| Some((size(f)?, f.as_str()))).max().map(|(_, f)| f)
+}
+
 impl Ident {
     pub fn new(aumid: Option<String>, exe: Option<String>) -> Self {
         let clean = |s: Option<String>| s.map(|s| s.to_lowercase()).filter(|s| !s.is_empty());
@@ -328,6 +343,25 @@ mod tests {
         let mail = id("Mail!App", r"C:\Windows\System32\ApplicationFrameHost.exe");
         assert_eq!(calc.score(&mail), 0);
         assert_eq!(Ident::default().score(&Ident::default()), 0);
+    }
+
+    #[test]
+    fn finds_the_logo_without_a_square() {
+        let files = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let whatsapp = files(&[
+            "AppList.png",
+            "AppList.scale-400.png",
+            "AppList.targetsize-256.png",
+            "AppList.targetsize-60_altform-unplated.png",
+            "AppList.targetsize-96_altform-unplated.png",
+            "AppList.targetsize-96_altform-lightunplated.png",
+            "AppList.targetsize-256_altform-unplated_contrast-black.png",
+            "AppListWide.targetsize-256_altform-unplated.png",
+        ]);
+        assert_eq!(bare_logo(r"Assets\AppList.png", &whatsapp), Some("AppList.targetsize-96_altform-unplated.png"));
+        assert_eq!(bare_logo(r"Assets\AppList.png", &files(&["AppList.png", "AppList.scale-200.png"])), None);
+        let one = files(&["SQUARE44x44Logo.targetsize-48_altform-unplated.PNG"]);
+        assert_eq!(bare_logo(r"assets\Square44x44Logo.png", &one), Some(one[0].as_str()));
     }
 
     #[test]

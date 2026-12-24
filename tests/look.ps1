@@ -45,6 +45,7 @@ Edit 'background = "frosted"' 'background = "none"'; Behind; $none = Strip $y; S
 Run $Exe '--quit'; Start-Sleep 1; [U]::ShowWindow([U]::FindWindow('Shell_TrayWnd', [NullString]::Value), 0) | Out-Null; Behind; $dockless = Strip $y
 "    contrast: liquid $(Contrast $liquid), frosted $(Contrast $frosted), none $(Contrast $none), without the dock $(Contrast $dockless)"
 "    differs from what is behind by: liquid $(Differs $liquid $dockless), frosted $(Differs $frosted $dockless), none $(Differs $none $dockless)"
+Check 'frosted glass lets colours through, but no shapes' ((Contrast $frosted) -in 3..70 -and (Differs $frosted $dockless) -gt 12)
 Check 'with no background only the icons are there' ((Differs $none $dockless) -lt 2)
 if ((Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\Dwm).ForceEffectMode) {
   Check 'liquid glass is clear' ((Contrast $liquid) -gt 2 * (Contrast $frosted))

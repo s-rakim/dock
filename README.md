@@ -20,7 +20,7 @@ It copies itself to `%LOCALAPPDATA%\Programs\Dock` and starts with Windows from 
 
 Every six hours the dock asks GitHub whether there is a new release. If so, it downloads it, compares its checksum with the one GitHub lists, and changes over once you have been away from the mouse and keyboard for three minutes, or the next time you sign in. You can also look for one yourself, or switch this off, in the settings under **General**.
 
-Made for Windows 11. It should run on Windows 10 1903 or later, with a solid background instead of frosted glass, but that is untested.
+Runs on Windows 11, and on Windows 10 1903 or later.
 
 ## Using it
 
@@ -39,13 +39,15 @@ Made for Windows 11. It should run on Windows 10 1903 or later, with a solid bac
 | Right-click the line | Hiding, magnification, size, settings, quit |
 | Drag the menu bar's lower edge | Make it bigger or smaller |
 
-An app that wants attention hops. The Windows logo opens Start, the switches open Quick Settings, and the date opens notifications and the calendar. The weather opens a forecast, once you have chosen a place.
+An app that wants attention hops. The Windows logo opens Start, the gear opens Settings, and the date opens notifications and the calendar. The weather opens a forecast, once you have chosen a place.
 
 The dock lives on your main display. Taskbars on other displays are hidden along with it.
 
+If an app covers the whole screen, push the pointer against the bottom edge for a moment and the dock comes up over it. That can be switched off under **Windows** in the settings, for games.
+
 ### The menu bar
 
-What else was on the taskbar is along the top of the screen: the arrow for hidden apps, tray icons that always show, Wi-Fi, sound, battery, date and time. Click them and Windows' own flyouts open underneath. On the left are a Windows menu, with Sleep, Restart and the like, and the app you are in. It writes in black or white, whichever reads better on your wallpaper.
+What else was on the taskbar is along the top of the screen: the arrow for hidden apps, tray icons that always show, the weather, Wi-Fi, search, Control Center, sound, battery, date and time. Click them and Windows' own flyouts open underneath. Each can be left out. Your own apps can go there too: right-click one on the dock and choose **Add to Menu Bar**. On the left are a Windows menu, with Sleep, Restart and the like, and the app you are in. It writes in black or white, whichever reads better on your wallpaper.
 
 The black pill in the middle is the island. It shows what is playing, and tells you when the volume changes or the charger goes in. Click it for the player, or for a clock when nothing is on.
 
@@ -59,10 +61,10 @@ The dock is clear, and its rim bends whatever is behind it. That takes live pict
 
 Right-click the line and choose **Dock Settings…**. Changes show on the dock as you make them.
 
-- **Icons**: original, light, vivid, dark or tinted, for all of them at once. Pick a single icon to give it your own picture, tile color or name, or drop a picture on it.
+- **Icons**: original, logos only, light, vivid, dark or tinted, for all of them at once. Logos only means no tiles anywhere, not even those an app has built into its icon. Pick a single icon to give it your own picture, tile color or name, or drop a picture on it.
 - **Dock**: theme, background (liquid glass, frosted, or none, which leaves only the icons), size, magnification, spacing, distance from the edge, and which built-in icons to show.
-- **Menu Bar**: whether there is one, its height, the island, and what is on it.
-- **Windows**: whether the dock stays, hides, or only makes way for windows that reach it, and when to show previews.
+- **Menu Bar**: whether there is one, its height, the island, and what is on it, your own apps included.
+- **Windows**: whether the dock stays, hides, or only makes way for windows that reach it, whether it comes up over fullscreen apps, and when to show previews.
 - **Weather**: the place and the unit. Forecasts come from [Open-Meteo](https://open-meteo.com), which is asked nothing until you search for a place.
 
 It is all kept in `%APPDATA%\Dock\config.toml`, which you can edit by hand too.

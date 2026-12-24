@@ -34,10 +34,14 @@ pub struct Config {
     /// Tile size in percent.
     pub tile_scale: u32,
     pub start_icon: StartIcon,
+    pub controls_icon: ControlsIcon,
     /// Show File Explorer with the Finder's face.
     pub finder: bool,
 
     pub hiding: Hiding,
+    /// Pushing the pointer against the bottom edge brings the dock up even while
+    /// an app has the whole screen.
+    pub over_fullscreen: bool,
     /// Which apps show their windows while the cursor rests on them.
     pub previews: Previews,
     /// Clicking the app you are already in minimises it, as the taskbar does.
@@ -55,6 +59,9 @@ pub struct Config {
     pub bar_height: f32,
     pub bar_app: bool,
     pub bar_hidden: bool,
+    pub bar_weather: bool,
+    pub bar_search: bool,
+    pub bar_controls: bool,
     pub bar_status: bool,
     pub bar_clock: bool,
     /// The black pill in the middle of it.
@@ -84,6 +91,9 @@ pub struct Config {
 
     #[serde(rename = "pin")]
     pub pins: Vec<Pin>,
+    /// Apps on the menu bar.
+    #[serde(rename = "bar_pin", skip_serializing_if = "Vec::is_empty")]
+    pub bar_pins: Vec<Pin>,
     /// Changes to single icons, by app.
     #[serde(rename = "icon")]
     pub icons: BTreeMap<String, Icon>,
@@ -131,6 +141,8 @@ impl Spacing {
 #[serde(rename_all = "lowercase")]
 pub enum IconStyle {
     Original,
+    /// No tiles anywhere, the dock's own icons included.
+    Logos,
     Light,
     Vivid,
     Dark,
@@ -143,6 +155,24 @@ pub enum StartIcon {
     Tile,
     Logo,
     Grid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlsIcon {
+    /// Opens Settings, as it does on a Mac.
+    Gear,
+    /// Opens Quick Settings, or the Action Center.
+    Switches,
+}
+
+impl ControlsIcon {
+    pub fn name(self) -> &'static str {
+        match self {
+            ControlsIcon::Gear => "Settings",
+            ControlsIcon::Switches => "Control Center",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,8 +247,10 @@ impl Default for Config {
             tint: String::new(),
             tile_scale: 100,
             start_icon: StartIcon::Tile,
+            controls_icon: ControlsIcon::Gear,
             finder: false,
             hiding: Hiding::Never,
+            over_fullscreen: true,
             previews: Previews::Always,
             click_minimizes: true,
             open_at_login: true,
@@ -229,6 +261,9 @@ impl Default for Config {
             bar_height: 28.0,
             bar_app: true,
             bar_hidden: true,
+            bar_weather: true,
+            bar_search: true,
+            bar_controls: true,
             bar_status: true,
             bar_clock: true,
             island: true,
@@ -243,6 +278,7 @@ impl Default for Config {
             taskbar: vec![],
             place: None,
             pins: vec![],
+            bar_pins: vec![],
             icons: BTreeMap::new(),
         }
     }
@@ -300,6 +336,7 @@ impl Config {
     pub fn look(&self, accent: [u8; 3]) -> Look {
         let style = match self.icon_style {
             IconStyle::Original => Style::Original,
+            IconStyle::Logos => Style::Bare,
             IconStyle::Light => Style::Light,
             IconStyle::Vivid => Style::Vivid,
             IconStyle::Dark => Style::Dark,
@@ -313,7 +350,7 @@ impl Config {
     pub fn patched(&self, patch: serde_json::Map<String, serde_json::Value>) -> Result<Self, serde_json::Error> {
         let mut all = serde_json::to_value(self)?;
         if let Some(all) = all.as_object_mut() {
-            all.extend(patch.into_iter().filter(|(k, _)| k != "pin"));
+            all.extend(patch.into_iter().filter(|(k, _)| k != "pin" && k != "bar_pin"));
         }
         serde_json::from_value(all).map(Self::tidied)
     }

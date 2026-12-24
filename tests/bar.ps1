@@ -48,6 +48,8 @@ Press (Spot 'App') 14; Check 'and the menu of the app' (Wait { $null -ne (Rect '
 Press (Spot 'Hidden') 14
 Check 'the hidden apps open' (Wait { $null -ne (Rect 'TopLevelWindowForOverflowXamlIsland') } 5000)
 Start-Sleep 1; $r = Rect 'TopLevelWindowForOverflowXamlIsland'; Shot 'hidden-apps'; Check 'under the bar' ($r -and $r.T -ge 28 -and $r.T -lt 80)
+$h1 = [U]::FindWindow('TopLevelWindowForOverflowXamlIsland', [NullString]::Value); $p = New-Object POINT; $p.X = [int](($r.L + $r.R) / 2); $p.Y = [int](($r.T + $r.B) / 2)
+Check 'in front of everything else' ([U]::GetAncestor([U]::WindowFromPoint($p), 2) -eq $h1)
 Check 'with the taskbar still away' (-not (Tray))
 Press (Spot 'Hidden') 14; Check 'and close again' (Wait { $null -eq (Rect 'TopLevelWindowForOverflowXamlIsland') } 4000)
 # Their windows are as high as the screen, so look where on it something appears.
@@ -61,6 +63,22 @@ Press (Spot 'Network') 14; Start-Sleep 2; Check 'and close again' ([U]::Showing(
 Press (Spot 'Clock') 14; Start-Sleep 3; Shot 'notifications'; Hangs 'the notifications open' $before 100
 (Report) -split "`n" | Select-String 'hangs from' | % { "    $_" }
 Press (Spot 'Clock') 14; Start-Sleep 1; Key 0x1B; Start-Sleep 1
+
+Press (Spot 'Search') 14; Start-Sleep 3; Shot 'search'; Check 'search opens' ([U]::Class([U]::GetForegroundWindow()) -match 'CoreWindow|Search'); Key 0x1B; Start-Sleep -m 700; Key 0x1B; Start-Sleep 1
+Press (Spot 'Controls') 14; Start-Sleep 3; Hangs 'Control Center opens' $before; Press (Spot 'Controls') 14; Start-Sleep 2
+Press (Spot 'Weather') 14; Check 'the weather asks for a place first' (Wait { [U]::IsWindowVisible([U]::FindWindow('DockSettings', [NullString]::Value)) } 60000); Shot 'weather-page'
+[U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null; Start-Sleep 1
+Add-Content $Config "`n[place]`nname = 'Nairobi, Kenya'`nlatitude = -1.28`nlongitude = 36.82`n" -Encoding ascii
+if (Wait { (Report) -match 'it is .* degrees|Weather \d+-\d+' -and ((Spot 'Weather') -gt 0) } 5000) { Start-Sleep 6; Press (Spot 'Weather') 14; Check 'then it shows the forecast' (Wait { $null -ne (Panel) } 8000); $r = Panel; Check 'under the bar' ($r -and $r.T -lt 60); Shot 'forecast'; Start-Sleep 1; Away; Check 'and puts it away again' (Wait { $null -eq (Panel) } 3000) }
+
+'Apps on it'
+$n = 0; while ((Report) -notmatch 'Pin\(0\)' -and $n -lt 1) { $n++; $x = Icon 1; Glide $x 300 $x ($H - 30); Start-Sleep -m 600; RightClick; Wait { $null -ne (Rect '#32768') } 3000 | Out-Null; Shot 'app-menu-dock'; Key 0x41; Start-Sleep 2; Away }
+Check 'an app moves up there from its menu' ((Report) -match 'Pin\(0\) \d+-\d+'); Shot 'app-on-bar'
+Check 'and it is remembered' ((Get-Content $Config -Raw) -match '\[\[bar_pin\]\]')
+$x = Spot 'Pin\(0\)'; Check 'left of the weather' ($x -lt (Spot 'Weather') -and $x -gt (Spot 'Hidden'))
+$was = [U]::GetForegroundWindow(); Press $x 14; Check 'a click opens it' (Wait { [U]::GetForegroundWindow() -ne $was -and [U]::GetForegroundWindow() -ne 0 } 15000); Start-Sleep 2; Shot 'app-from-bar'
+Point ([int](Spot 'Pin\(0\)')) 14; Start-Sleep -m 200; RightClick; Check 'it has a menu' (Wait { $null -ne (Rect '#32768') } 3000); Shot 'app-bar-menu'; Key 0x52; Start-Sleep 2
+Check 'which takes it off again' ((Report) -notmatch 'Pin\(0\)' -and (Get-Content $Config -Raw) -notmatch 'bar_pin')
 
 'Another size'
 Point 400 26; Start-Sleep -m 200; Down; Glide 400 26 400 42 10; Start-Sleep -m 300; Up; Start-Sleep 1; Away

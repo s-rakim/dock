@@ -11,13 +11,18 @@
 //! around it and shows its picture a little less enlarged, which moves what is
 //! seen at the edge the way a thick, rounded rim does.
 
-use crate::{config, note, render, wins};
-use std::{collections::HashMap, ffi::c_void, mem::transmute, process::Command, ptr::null_mut, time::{Duration, Instant}};
+use crate::{
+    config::{self, Background},
+    note,
+    render::{Bar, Palette, Renderer},
+    wins,
+};
+use std::{cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, mem::transmute, process::Command, ptr::null_mut, time::{Duration, Instant}};
 use windows::{
     core::{w, IUnknown, Interface, Result, BOOL, GUID, HRESULT, HSTRING, PCSTR, PCWSTR},
     Foundation::{IPropertyValue, PropertyValue},
     Graphics::Effects::*,
-    UI::{Color, Composition::*},
+    UI::Composition::*,
     Win32::{
         Foundation::*,
         Graphics::{Direct2D::*, DirectComposition::*, Dwm::*, Dxgi::IDXGIDevice},
@@ -160,12 +165,16 @@ pub struct Backdrop {
     softener: SpriteVisual,
     soft: CompositionVisualSurface,
     area: RECT,
-    scale: f32,
+    softness: (f32, f32),
     pictures: HashMap<isize, Picture>,
     order: Vec<isize>,
 }
 
 impl Backdrop {
+    pub fn is_empty(&self) -> bool {
+        self.pictures.is_empty()
+    }
+
     /// `host`: a window of ours that is on screen whenever the glass is.
     pub fn new(compositor: &Compositor, device: &IDCompositionDesktopDevice, host: HWND) -> Result<Self> {
         let c = compositor;
@@ -185,7 +194,7 @@ impl Backdrop {
             softener,
             soft,
             area: RECT::default(),
-            scale: 0.0,
+            softness: (0.0, 0.0),
             pictures: HashMap::new(),
             order: vec![],
         })
@@ -201,7 +210,7 @@ impl Backdrop {
 
     /// The part of the screen that has glass in it right now. The smaller, the
     /// less there is to blur.
-    pub fn set_area(&mut self, area: RECT, scale: f32) -> Result<bool> {
+    pub fn set_area(&mut self, area: RECT) -> Result<bool> {
         let moved = self.area != area;
         if moved {
             self.area = area;
@@ -213,24 +222,28 @@ impl Backdrop {
                 p.visual.SetOffset(self.within(&p.rect))?;
             }
         }
-        if self.scale == scale {
-            return Ok(moved);
+        Ok(moved)
+    }
+
+    /// How much the picture is blurred, in pixels, and how rich its colours are.
+    pub fn soften(&mut self, blur: f32, rich: f32) -> Result<()> {
+        if self.softness == (blur, rich) {
+            return Ok(());
         }
-        self.scale = scale;
+        self.softness = (blur, rich);
         let source: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("behind"))?.cast()?;
         let blur: IGraphicsEffect = Effect {
             id: CLSID_D2D1GaussianBlur,
             // How far, how thoroughly (0: quickly), and 1: nothing seeps in from outside.
-            values: vec![Value::Float(3.0 * scale), Value::Choice(0), Value::Choice(1)],
+            values: vec![Value::Float(blur), Value::Choice(0), Value::Choice(1)],
             source,
         }
         .into();
-        let rich: IGraphicsEffect =
-            Effect { id: CLSID_D2D1Saturation, values: vec![Value::Float(1.35)], source: blur.cast()? }.into();
-        let brush = self.compositor.CreateEffectFactory(&rich)?.CreateBrush()?;
+        let all: IGraphicsEffect =
+            Effect { id: CLSID_D2D1Saturation, values: vec![Value::Float(rich)], source: blur.cast()? }.into();
+        let brush = self.compositor.CreateEffectFactory(&all)?.CreateBrush()?;
         brush.SetSourceParameter(&HSTRING::from("behind"), &self.from(&self.sharp)?)?;
-        self.softener.SetBrush(&brush)?;
-        Ok(moved)
+        self.softener.SetBrush(&brush)
     }
 
     /// Keeps the pictures where the windows are. `places`: where there is glass.
@@ -311,49 +324,24 @@ fn behind(places: &[RECT]) -> Vec<(isize, RECT)> {
     }
 }
 
-/// Cuts a visual to a box with round corners. Windows 11 does that by itself.
-/// Before, it takes a shape, which has to be drawn anew for every size.
-enum Cut {
-    Quick(RectangleClip),
-    Shape(CompositionRoundedRectangleGeometry),
-}
+/// Side of the picture of the light that follows the pointer.
+pub const GLOW: f32 = 128.0;
 
-impl Cut {
-    fn new(c: &Compositor, v: &Visual) -> Result<Self> {
-        if let Ok(clip) = c.CreateRectangleClip() {
-            v.SetClip(&clip)?;
-            return Ok(Cut::Quick(clip));
-        }
-        let shape = c.CreateRoundedRectangleGeometry()?;
-        v.SetClip(&c.CreateGeometricClipWithGeometry(&shape)?)?;
-        Ok(Cut::Shape(shape))
-    }
-
-    fn set(&self, size: Vector2, radius: f32) -> Result<()> {
-        let r = Vector2 { X: radius, Y: radius };
-        match self {
-            Cut::Quick(c) => {
-                c.SetRight(size.X)?;
-                c.SetBottom(size.Y)?;
-                c.SetTopLeftRadius(r)?;
-                c.SetTopRightRadius(r)?;
-                c.SetBottomLeftRadius(r)?;
-                c.SetBottomRightRadius(r)
-            }
-            Cut::Shape(s) => {
-                s.SetSize(size)?;
-                s.SetCornerRadius(r)
-            }
-        }
-    }
-}
-
-/// A piece of glass.
+/// A piece of glass. Its layers are cut out with ready-made masks: cutting them
+/// with shapes costs a graphics chip from 2015 most of its time.
 pub struct Pane {
     pub visual: ContainerVisual,
-    layers: Vec<(SpriteVisual, Cut, CompositionSurfaceBrush)>,
-    outline: Cut,
+    layers: Vec<(SpriteVisual, CompositionMaskBrush, CompositionSurfaceBrush)>,
     glint: SpriteVisual,
+    light: CompositionMaskBrush,
+    glow: RefCell<Option<CompositionSurfaceBrush>>,
+    flat: Cell<bool>,
+}
+
+/// How round the corners of each layer are. Flat glass has only the one.
+pub fn corners(thickness: f32, radius: f32, scale: f32, flat: bool) -> Vec<f32> {
+    let one = |i| (radius - bend(i as f32 / (LAYERS - 1) as f32, thickness, scale).0).max(3.0 * scale);
+    (0..if flat { 1 } else { LAYERS }).map(one).collect()
 }
 
 impl Pane {
@@ -362,44 +350,54 @@ impl Pane {
         let visual = c.CreateContainerVisual()?;
         let mut layers = vec![];
         for _ in 0..LAYERS {
-            let (layer, brush) = (c.CreateSpriteVisual()?, b.from(&b.soft)?);
-            let cut = Cut::new(c, &layer.cast()?)?;
-            layer.SetBrush(&brush)?;
+            let (layer, cut, picture) = (c.CreateSpriteVisual()?, c.CreateMaskBrush()?, b.from(&b.soft)?);
+            cut.SetSource(&picture)?;
+            layer.SetBrush(&cut)?;
             visual.Children()?.InsertAtTop(&layer)?;
-            layers.push((layer, cut, brush));
+            layers.push((layer, cut, picture));
         }
-        // The light that follows the pointer.
-        let inside = c.CreateContainerVisual()?;
-        let outline = Cut::new(c, &inside.cast()?)?;
-        inside.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let light = c.CreateRadialGradientBrush()?;
-        for (at, a) in [(0.0, 120), (0.4, 46), (1.0, 0)] {
-            let stop = c.CreateColorGradientStopWithOffsetAndColor(at, Color { A: a, R: 255, G: 255, B: 255 })?;
-            light.ColorStops()?.Append(&stop)?;
-        }
-        let glint = c.CreateSpriteVisual()?;
+        let (glint, light) = (c.CreateSpriteVisual()?, c.CreateMaskBrush()?);
         glint.SetBrush(&light)?;
         glint.SetOpacity(0.0)?;
-        inside.Children()?.InsertAtTop(&glint)?;
-        visual.Children()?.InsertAtTop(&inside)?;
-        Ok(Pane { visual, layers, outline, glint })
+        visual.Children()?.InsertAtTop(&glint)?;
+        Ok(Pane { visual, layers, glint, light, glow: RefCell::new(None), flat: Cell::new(false) })
+    }
+
+    /// `masks`: one for each of `corners`. `glow`: the light, `GLOW` wide.
+    pub fn cut(&self, masks: &[CompositionNineGridBrush], glow: CompositionSurfaceBrush) -> Result<()> {
+        self.flat.set(masks.len() == 1);
+        for (i, (layer, cut, _)) in self.layers.iter().enumerate() {
+            layer.SetIsVisible(i < masks.len())?;
+            if let Some(m) = masks.get(i) {
+                cut.SetMask(m)?;
+            }
+        }
+        glow.SetStretch(CompositionStretch::None)?;
+        glow.SetHorizontalAlignmentRatio(0.0)?;
+        glow.SetVerticalAlignmentRatio(0.0)?;
+        self.light.SetSource(&glow)?;
+        self.light.SetMask(&masks[0])?;
+        self.glow.replace(Some(glow));
+        Ok(())
     }
 
     /// `at`: within the parent. `screen`: the same corner on the screen.
-    pub fn place(&self, b: &Backdrop, at: (f32, f32), screen: (f32, f32), (w, h): (f32, f32), radius: f32, scale: f32) -> Result<()> {
+    pub fn place(&self, b: &Backdrop, at: (f32, f32), screen: (f32, f32), (w, h): (f32, f32), scale: f32) -> Result<()> {
         let (x, y) = (screen.0 - b.area.left as f32, screen.1 - b.area.top as f32);
         self.visual.SetOffset(Vector3 { X: at.0, Y: at.1, Z: 0.0 })?;
         self.visual.SetSize(Vector2 { X: w, Y: h })?;
-        self.outline.set(Vector2 { X: w, Y: h }, radius)?;
-        for (i, (layer, cut, brush)) in self.layers.iter().enumerate() {
-            let (d, s) = bend(i as f32 / (LAYERS - 1) as f32, w.min(h), scale);
+        self.glint.SetSize(Vector2 { X: w, Y: h })?;
+        for (i, (layer, _, picture)) in self.layers.iter().enumerate() {
+            let (d, s) = if self.flat.get() { (0.0, 0.0) } else { bend(i as f32 / (LAYERS - 1) as f32, w.min(h), scale) };
             let size = Vector2 { X: (w - d * 2.0).max(1.0), Y: (h - d * 2.0).max(1.0) };
             let k = Vector2 { X: size.X / (w - s * 2.0).max(1.0), Y: size.Y / (h - s * 2.0).max(1.0) };
             layer.SetOffset(Vector3 { X: d, Y: d, Z: 0.0 })?;
             layer.SetSize(size)?;
-            cut.set(size, (radius - d).max(3.0 * scale))?;
-            brush.SetScale(k)?;
-            brush.SetOffset(Vector2 { X: -(x + s) * k.X, Y: -(y + s) * k.Y })?;
+            picture.SetScale(k)?;
+            picture.SetOffset(Vector2 { X: -(x + s) * k.X, Y: -(y + s) * k.Y })?;
+            if self.flat.get() {
+                break;
+            }
         }
         Ok(())
     }
@@ -407,8 +405,11 @@ impl Pane {
     /// Where the light falls, from the pane's corner, and how strongly.
     pub fn shine(&self, x: f32, y: f32, size: f32, strength: f32) -> Result<()> {
         self.glint.SetOpacity(strength)?;
-        self.glint.SetSize(Vector2 { X: size, Y: size })?;
-        self.glint.SetOffset(Vector3 { X: x - size / 2.0, Y: y - size / 2.0, Z: 0.0 })
+        if let Some(g) = &*self.glow.borrow() {
+            g.SetScale(Vector2 { X: size / GLOW, Y: size / GLOW })?;
+            g.SetOffset(Vector2 { X: x - size / 2.0, Y: y - size / 2.0 })?;
+        }
+        Ok(())
     }
 }
 
@@ -425,9 +426,6 @@ fn bend(t: f32, thickness: f32, scale: f32) -> (f32, f32) {
 /// Runs once in a process of its own, where a crash does no harm.
 pub fn try_out() -> Result<()> {
     unsafe {
-        let _queue = render::queue()?;
-        let gpu: IDXGIDevice = render::d3d_device()?.cast()?;
-        let (c, device) = compositor(&gpu)?;
         let class = w!("DockTrial");
         let module = GetModuleHandleW(None)?.into();
         unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -436,20 +434,20 @@ pub fn try_out() -> Result<()> {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: module, lpszClassName: class, ..Default::default() });
         let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
         let h = CreateWindowExW(style, class, w!(""), WS_POPUP, 0, 0, 64, 64, None, None, Some(module), None)?;
-        let target = render::target(&c, h)?;
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let mut b = Backdrop::new(&c, &device, h)?;
-        let area = RECT { left: 0, top: 0, right: 200, bottom: 200 };
-        b.set_area(area, 1.0)?;
-        b.follow(&[area])?;
-        if b.pictures.is_empty() {
-            return Err(E_FAIL.into());
-        }
-        let pane = Pane::new(&b)?;
-        pane.place(&b, (0.0, 0.0), (0.0, 0.0), (64.0, 64.0), 16.0, 1.0)?;
+        let mut r = Renderer::new(h, true)?;
         // It has to be on screen to count, but nobody needs to notice.
-        pane.visual.SetOpacity(0.01)?;
-        target.SetRoot(&pane.visual)?;
+        r.dim()?;
+        let area = RECT { left: 0, top: 0, right: 200, bottom: 200 };
+        r.set_area(area)?;
+        r.follow(&[area])?;
+        for look in [Background::Liquid, Background::Frosted] {
+            r.set_frame(60.0, 1.0, &Palette { dark: false, blur: true, mirrored: true, look })?;
+            r.place_bar(&Bar { left: 0.0, width: 64.0, top: 0.0, height: 60.0, slide: 0.0, light: (9.0, 9.0, 1.0) })?;
+            r.commit();
+            DwmFlush()?;
+        }
+        let (Some(device), true) = (r.device(), r.sees_something()) else { return Err(E_FAIL.into()) };
         for _ in 0..4 {
             device.Commit()?;
             DwmFlush()?;

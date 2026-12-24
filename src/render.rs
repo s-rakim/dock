@@ -4,8 +4,9 @@
 use crate::{
     art::Painted,
     config::Background,
-    glass::{Backdrop, Pane},
+    glass::{self, Backdrop, Pane},
     pixels::Image,
+    symbols,
     tiles::MARGIN,
 };
 use std::{cell, mem::ManuallyDrop};
@@ -42,6 +43,8 @@ pub struct Panel {
     pane: Option<Pane>,
     /// Where on the screen its window is.
     place: cell::Cell<(f32, f32)>,
+    /// What its pane was cut for.
+    shape: cell::Cell<(f32, f32, f32, bool)>,
     _target: DesktopWindowTarget,
 }
 
@@ -64,10 +67,17 @@ pub fn side(tile: f32) -> u32 {
 pub struct Palette {
     pub dark: bool,
     pub blur: bool,
+    /// Frosted glass made from the pictures that liquid glass is made of, for a
+    /// Windows that has no blur to offer.
+    pub mirrored: bool,
     pub look: Background,
 }
 
 impl Palette {
+    fn is_pane(&self) -> bool {
+        self.look == Background::Liquid || (self.look == Background::Frosted && self.mirrored)
+    }
+
     fn tint(&self) -> ([u8; 3], f32) {
         match (self.dark, self.blur) {
             (true, true) => ([28, 28, 32], 0.42),
@@ -129,7 +139,6 @@ pub struct Renderer {
     dot_brush: Option<CompositionSurfaceBrush>,
     line: CompositionColorBrush,
     frame_margin: f32,
-    radius: f32,
     scale: f32,
     lens: Option<Lens>,
     /// Where on the screen the canvas starts.
@@ -269,7 +278,6 @@ impl Renderer {
                 dot_brush: None,
                 line,
                 frame_margin: 0.0,
-                radius: 0.0,
                 scale: 1.0,
                 lens,
                 canvas: Default::default(),
@@ -307,9 +315,9 @@ impl Renderer {
     }
 
     /// The part of the screen that has glass in it. Says whether that is news.
-    pub fn set_area(&mut self, area: RECT, scale: f32) -> Result<bool> {
+    pub fn set_area(&mut self, area: RECT) -> Result<bool> {
         match &mut self.lens {
-            Some(l) => l.backdrop.set_area(area, scale),
+            Some(l) => l.backdrop.set_area(area),
             None => Ok(false),
         }
     }
@@ -320,6 +328,55 @@ impl Renderer {
             Some(l) => l.backdrop.follow(places),
             None => Ok(()),
         }
+    }
+
+    /// Hardly to be seen. For the trial.
+    pub fn dim(&self) -> Result<()> {
+        self.root.SetOpacity(0.01)
+    }
+
+    pub fn device(&self) -> Option<&IDCompositionDesktopDevice> {
+        self.lens.as_ref().map(|l| &l.device)
+    }
+
+    pub fn sees_something(&self) -> bool {
+        self.lens.as_ref().is_some_and(|l| !l.backdrop.is_empty())
+    }
+
+    /// Cuts a pane to shape.
+    fn cut(&self, pane: &Pane, thickness: f32, radius: f32, scale: f32, flat: bool) -> Result<()> {
+        let masks = glass::corners(thickness, radius, scale, flat).into_iter().map(|r| {
+            let inset = r.ceil() + 1.0;
+            let side = inset * 2.0 + 2.0;
+            let mask = self.paint(side, side, |c| unsafe {
+                let white = c.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
+                c.FillRoundedRectangle(&rounded(rect(0.0, 0.0, side, side), r), &white);
+                Ok(())
+            })?;
+            let grid = self.compositor.CreateNineGridBrush()?;
+            grid.SetSource(&mask)?;
+            grid.SetInsetsWithValues(inset, inset, inset, inset)?;
+            Ok(grid)
+        });
+        let masks = masks.collect::<Result<Vec<_>>>()?;
+        let side = glass::GLOW;
+        let glow = self.paint(side, side, |c| unsafe {
+            let stops = [(0.0, 0.47), (0.4, 0.18), (1.0, 0.0)]
+                .map(|(position, a)| D2D1_GRADIENT_STOP { position, color: rgba(255, 255, 255, a) });
+            let rt: ID2D1RenderTarget = c.cast()?;
+            let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let mid = Vector2 { X: side / 2.0, Y: side / 2.0 };
+            let round = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: mid,
+                gradientOriginOffset: Vector2::default(),
+                radiusX: side / 2.0,
+                radiusY: side / 2.0,
+            };
+            let brush = c.CreateRadialGradientBrush(&round, None, &stops)?;
+            c.FillRectangle(&rect(0.0, 0.0, side, side), &brush);
+            Ok(())
+        })?;
+        pane.cut(&masks, glow)
     }
 
     /// With a lens nothing shows until this is called.
@@ -408,11 +465,17 @@ impl Renderer {
         let edge = margin + radius.ceil() + 2.0;
         let (w, h) = (edge * 2.0 + 4.0, height + margin * 2.0);
         let px = scale.max(1.0).floor();
-        self.radius = radius;
         self.scale = scale;
         let liquid = p.look == Background::Liquid;
-        if let Some(l) = &self.lens {
-            l.pane.visual.SetIsVisible(liquid)?;
+        if let Some(l) = &mut self.lens {
+            l.pane.visual.SetIsVisible(p.is_pane())?;
+            if p.is_pane() {
+                let (blur, rich) = if liquid { (3.0, 1.35) } else { (20.0, 1.6) };
+                l.backdrop.soften(blur * scale, rich)?;
+            }
+        }
+        if let Some(l) = self.lens.as_ref().filter(|_| p.is_pane()) {
+            self.cut(&l.pane, height, radius, scale, !liquid)?;
         }
         let brush = self.paint(w, h, |c| unsafe {
             let body = rect(margin, margin, w - margin * 2.0, height);
@@ -451,7 +514,7 @@ impl Renderer {
         self.frame_margin = margin;
 
         self.outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-        if p.blur && p.look == Background::Frosted {
+        if p.blur && p.look == Background::Frosted && !p.mirrored {
             self.backdrop.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
         } else {
             self.backdrop.SetBrush(None::<&CompositionBrush>)?;
@@ -490,7 +553,7 @@ impl Renderer {
         self.outline.SetSize(Vector2 { X: w, Y: b.height })?;
         if let Some(l) = &self.lens {
             let on_screen = (self.canvas.get().0 + x, self.canvas.get().1 + b.top + b.slide);
-            l.pane.place(&l.backdrop, (x, b.top), on_screen, (w, b.height), self.radius, self.scale)?;
+            l.pane.place(&l.backdrop, (x, b.top), on_screen, (w, b.height), self.scale)?;
             let (lx, ly, strength) = b.light;
             l.pane.shine(lx - x, ly - b.top, b.height * 3.4, strength)?;
         }
@@ -550,6 +613,13 @@ impl Renderer {
             for l in &p.text {
                 let row = rect(0.0, t * (MARGIN + l.y) - 1.0, side, 2.0);
                 let [r, g, b] = l.ink;
+                if l.halo {
+                    let d = (t * 0.02).max(0.7);
+                    for (dx, dy, a) in [(-d, 0.0, 0.16), (d, 0.0, 0.16), (0.0, -d, 0.1), (0.0, d, 0.3), (0.0, d * 2.0, 0.18)] {
+                        let near = D2D_RECT_F { left: row.left + dx, right: row.right + dx, top: row.top + dy, bottom: row.bottom + dy };
+                        self.centred(c, &l.text, t * l.size, l.weight, near, rgba(0, 0, 0, a))?;
+                    }
+                }
                 self.centred(c, &l.text, t * l.size, l.weight, row, rgba(r, g, b, 1.0))?;
             }
             Ok(())
@@ -657,6 +727,64 @@ impl Renderer {
         Ok(())
     }
 
+    /// A line drawing, `r` wide and high.
+    pub fn symbol(&self, c: &ID2D1DeviceContext, d: symbols::Drawing, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
+        use symbols::{Ink, Step};
+        let u = (r.right - r.left) / 16.0;
+        let at = |x: f32, y: f32| Vector2 { X: r.left + x * u, Y: r.top + y * u };
+        unsafe {
+            let brush = c.CreateSolidColorBrush(&ink, None)?;
+            let round = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                ..Default::default()
+            };
+            let factory: ID2D1Factory = self.factory.cast()?;
+            let round = factory.CreateStrokeStyle(&round, None)?;
+            for (how, path) in d {
+                let shape = factory.CreatePathGeometry()?;
+                let sink = shape.Open()?;
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                let begin = if *how == Ink::Fill { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+                let mut open = false;
+                for step in symbols::steps(path) {
+                    match step {
+                        Step::Move(x, y) => {
+                            if std::mem::replace(&mut open, true) {
+                                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            }
+                            sink.BeginFigure(at(x, y), begin);
+                        }
+                        Step::Line(x, y) => sink.AddLine(at(x, y)),
+                        Step::Arc(radius, long, clockwise, x, y) => sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: at(x, y),
+                            size: D2D_SIZE_F { width: radius * u, height: radius * u },
+                            rotationAngle: 0.0,
+                            sweepDirection: if clockwise { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
+                            arcSize: if long { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                        }),
+                        Step::Close => {
+                            open = false;
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        }
+                    }
+                }
+                if open {
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.Close()?;
+                match how {
+                    Ink::Fill => c.FillGeometry(&shape, &brush, None),
+                    Ink::Line(w) => c.DrawGeometry(&shape, &brush, w * u, &round),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn centred(&self, c: &ID2D1DeviceContext, s: &str, size: f32, weight: i32, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
         unsafe {
             let layout = self.text(s, size, weight, 1000.0)?;
@@ -738,7 +866,7 @@ impl Renderer {
             root.Children()?.InsertAtTop(&p.visual)?;
         }
         root.Children()?.InsertAtTop(&face)?;
-        Ok(Panel { root, back, outline, face, pane, place: Default::default(), _target: target })
+        Ok(Panel { root, back, outline, face, pane, place: Default::default(), shape: Default::default(), _target: target })
     }
 
     /// Its glass has to know where on the screen it is.
@@ -789,10 +917,16 @@ impl Renderer {
         p.face.SetSize(Vector2 { X: w.ceil(), Y: h.ceil() })?;
         if let (Some(l), Some(pane)) = (&self.lens, &p.pane) {
             let (x, y) = p.place.get();
-            pane.visual.SetIsVisible(liquid)?;
-            pane.place(&l.backdrop, (m, m), (x + m, y + m), (body.right - body.left, body.bottom - body.top), radius, scale)?;
+            pane.visual.SetIsVisible(look.is_pane())?;
+            let (bw, bh) = (body.right - body.left, body.bottom - body.top);
+            let shape = (bw.min(bh), radius, scale, liquid);
+            if look.is_pane() && p.shape.get() != shape {
+                self.cut(pane, shape.0, radius, scale, !liquid)?;
+                p.shape.set(shape);
+            }
+            pane.place(&l.backdrop, (m, m), (x + m, y + m), (bw, bh), scale)?;
         }
-        if look.blur && !liquid {
+        if look.blur && !look.is_pane() && look.look != Background::None {
             p.back.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
         } else {
             p.back.SetBrush(None::<&CompositionBrush>)?;

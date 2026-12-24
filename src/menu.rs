@@ -15,6 +15,11 @@ pub enum Action {
     NewWindow,
     Keep,
     Unpin,
+    /// On the menu bar, or off it again.
+    ToggleBar,
+    /// The same from the bar, by the place there.
+    OpenBarPin(usize),
+    OffBar(usize),
     Reveal,
     Quit,
     ForceQuit,

@@ -30,12 +30,15 @@ pub struct Text {
     /// Middle of the line, from the tile's top.
     pub y: f32,
     pub ink: [u8; 3],
+    /// There is no tile behind it, so it brings some shade along.
+    pub halo: bool,
 }
 
 /// `picture` is one the user chose to replace the icon.
 pub fn paint(art: &Art, picture: Option<&Image>, side: u32, look: Look, choice: Choice) -> Painted {
     let mut text = vec![];
-    let mut write = |t: &str, size, weight, y, ink| text.push(Text { text: t.into(), size, weight, y, ink });
+    let halo = look.style == Style::Bare && !matches!(choice, Choice::Color(_));
+    let mut write = |t: &str, size, weight, y, ink| text.push(Text { text: t.into(), size, weight, y, ink, halo });
     let image = match (picture, art) {
         (Some(p), _) => {
             // Chosen for how it looks, so it keeps its colours.
@@ -50,14 +53,14 @@ pub fn paint(art: &Art, picture: Option<&Image>, side: u32, look: Look, choice: 
         }
         (_, Art::Weather { sky, degrees }) => {
             let (image, light) = tiles::own(Own::Weather(*sky), side, look, choice);
-            write(degrees, 0.27, 600, 0.77, if light { [255; 3] } else { [28, 28, 30] });
+            write(degrees, if halo { 0.31 } else { 0.27 }, 600, if halo { 0.82 } else { 0.77 }, if light { [255; 3] } else { [28, 28, 30] });
             image
         }
         (_, Art::Calendar { month, day }) => {
             let (image, light) = tiles::blank(side, look, choice);
             let (red, ink) = if light { ([255, 105, 97], [255; 3]) } else { ([255, 59, 48], [28, 28, 30]) };
-            write(month, 0.19, 700, 0.22, red);
-            write(day, 0.54, 300, 0.6, ink);
+            write(month, if halo { 0.24 } else { 0.19 }, 700, if halo { 0.16 } else { 0.22 }, red);
+            write(day, if halo { 0.68 } else { 0.54 }, if halo { 400 } else { 300 }, 0.6, ink);
             image
         }
     };
@@ -99,5 +102,19 @@ mod tests {
         let weather = Art::Weather { sky: Sky::Rain, degrees: "7°".into() };
         assert_eq!(paint(&weather, None, 60, look, Choice::Auto).text[0].text, "7°");
         assert!(paint(&weather, Some(&red), 60, look, Choice::Auto).text.is_empty());
+    }
+
+    #[test]
+    fn logos_only_means_no_tile_anywhere() {
+        let look = Look { style: Style::Bare, scale: 100 };
+        // Just inside where a tile's left edge would be, halfway up.
+        let edge = |a: &Art| paint(a, None, 96, look, Choice::Auto).image.data[(48 * 96 + 13) * 4 + 3];
+        for own in [Own::Start, Own::Controls, Own::Weather(Sky::Moon)] {
+            assert!(edge(&Art::Own(own)) < 90, "{own:?} {}", edge(&Art::Own(own)));
+        }
+        let day = paint(&Art::Calendar { month: "M".into(), day: "1".into() }, None, 96, look, Choice::Auto);
+        assert!(day.image.data.iter().all(|&b| b == 0) && day.text.iter().all(|t| t.halo));
+        // Unless one was asked for.
+        assert_eq!(paint(&Art::Own(Own::Start), None, 96, look, Choice::Color([9, 9, 9])).image.data[(48 * 96 + 13) * 4 + 3], 255);
     }
 }

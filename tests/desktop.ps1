@@ -100,6 +100,9 @@ $form.Show(); $form.Activate(); [Windows.Forms.Application]::DoEvents()
 $canvas = [U]::FindWindow('DockCanvas', [NullString]::Value)
 Check 'the dock steps aside for a fullscreen app' (Wait { [Windows.Forms.Application]::DoEvents(); -not [U]::IsWindowVisible($canvas) } 5000)
 Shot 'fullscreen'
+1..12 | % { Point ([int]($W / 2)) ($H - 1); [Windows.Forms.Application]::DoEvents(); Start-Sleep -m 60 }
+Check 'pushing the bottom edge brings it up there too' (Wait { [Windows.Forms.Application]::DoEvents(); [U]::IsWindowVisible($canvas) -and (Bar).B - (Bar).T -gt 60 } 3000); Shot 'over-fullscreen'
+Point ([int]($W / 2)) 300; Check 'and it leaves again' (Wait { [Windows.Forms.Application]::DoEvents(); -not [U]::IsWindowVisible($canvas) } 5000)
 $form.Close(); $form.Dispose()
 Check 'and returns afterwards' (Wait { [Windows.Forms.Application]::DoEvents(); [U]::IsWindowVisible($canvas) } 5000)
 
@@ -126,6 +129,12 @@ Check 'the dock gives its space back' ((Work).B -eq $H)
 Check 'and gets out of the way' ((Bar).B - (Bar).T -le 2)
 Shot 'hidden'
 Glide ($W / 2) 200 ($W / 2) ($H - 1); Start-Sleep -m 700
+# Something that is always on top, right where the pointer has to go.
+$lid = New-Object Windows.Forms.Form -Property @{ FormBorderStyle = 'None'; StartPosition = 'Manual'; Bounds = "0,$($H - 40),$W,40"; BackColor = 'Purple'; Text = 'Lid'; TopMost = $true; ShowInTaskbar = $false }
+$lid.Show(); [Windows.Forms.Application]::DoEvents(); Start-Sleep 6; [Windows.Forms.Application]::DoEvents()
+1..12 | % { Point ([int]($W / 2)) ($H - 1); [Windows.Forms.Application]::DoEvents(); Start-Sleep -m 60 }
+Check 'even from behind something that is always on top' (Wait { [Windows.Forms.Application]::DoEvents(); (Bar).B - (Bar).T -gt 60 } 3000); Shot 'from-behind'
+$lid.Close(); $lid.Dispose(); Away; Start-Sleep 1; Glide ($W / 2) 200 ($W / 2) ($H - 1); Start-Sleep -m 700
 Check 'pushing the bottom edge brings it out' ((Bar).B - (Bar).T -gt 60)
 Shot 'revealed'
 Away; Edit 'hiding = "always"' 'hiding = "never"'

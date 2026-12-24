@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use windows::{
-    core::{w, Interface, HSTRING, PCWSTR},
+    core::{w, Interface, GUID, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Globalization::GetUserDefaultGeoName,
@@ -158,7 +158,31 @@ pub fn display_name(path: &str) -> Option<String> {
     }
 }
 
+/// The logo of a Store app. Windows 10 has the shell put it on a square in the
+/// accent colour, though most apps bring one that is meant to stand alone.
+fn store_logo(path: &str) -> Option<Image> {
+    let app = path.get(..APPS.len()).is_some_and(|p| p.eq_ignore_ascii_case(APPS));
+    if !app || crate::dock::is_windows_11() {
+        return None;
+    }
+    let it = item(path)?;
+    let read = |set: u128, pid| unsafe {
+        let key = PROPERTYKEY { fmtid: GUID::from_u128(set), pid };
+        it.GetString(&key).ok().and_then(take_text)
+    };
+    // PackageInstallPath and the small logo.
+    let folder = read(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3, 15)?;
+    let logo = Path::new(&folder).join(read(0x86d40b4d_9069_443c_819a_2a54090dccec, 2)?);
+    let names = fs::read_dir(logo.parent()?).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let names: Vec<String> = names.collect();
+    let file = ident::bare_logo(&logo.to_string_lossy(), &names)?;
+    picture(&logo.with_file_name(file).to_string_lossy())
+}
+
 pub fn icon(path: &str) -> Option<Image> {
+    if let Some(logo) = store_logo(path) {
+        return Some(logo);
+    }
     unsafe {
         let factory: IShellItemImageFactory = item(path)?.cast().ok()?;
         let bmp = factory.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
@@ -364,6 +388,11 @@ pub fn identify(pin: &Pin) -> Ident {
         exe = newest_squirrel(&exe, name).unwrap_or(exe);
     }
     Ident::new(id, Some(exe))
+}
+
+/// What an app is filed under in the settings.
+pub fn key_of(pin: &Pin) -> String {
+    identify(pin).key().map_or_else(|| pin.target.to_lowercase(), str::to_owned)
 }
 
 /// `…\Discord\Update.exe` + `Discord.exe` → `…\Discord\app-1.0.9\Discord.exe`
