@@ -98,6 +98,12 @@ $dead = @([regex]::Matches($r, '(?m)^(pinned |running)  .*?\]  (.*?)\r?$') | % {
 Check "every icon leads somewhere $($dead -join ', ')" ($dead.Count -eq 0)
 Close-Lab; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
 
+'The gear'
+Away; Settle 'Settings'; $x = (Bar).R - 7 - 59 * 4 + 29
+Glide ($W / 2) 200 $x $y; Start-Sleep -m 300; Shot 'gear'; Click
+Check 'it opens Settings' (Wait { (Get-Process SystemSettings -ErrorAction SilentlyContinue) -and [U]::Class([U]::GetForegroundWindow()) -eq 'ApplicationFrameWindow' } 30000)
+Start-Sleep 1; Away; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Settle 'Settings'
+
 'An app that updates itself'
 Move-Item "$lab\Updater\app-1.0" "$lab\Updater\app-2.0"
 Link 'Fresh' "$lab\Updater\app-2.0\Fresh.exe"

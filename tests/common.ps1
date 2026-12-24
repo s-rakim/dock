@@ -78,6 +78,13 @@ function Click { Down; Start-Sleep -m 60; Up }
 function RightClick { [U]::mouse_event(8, 0, 0, 0, 0); Start-Sleep -m 60; [U]::mouse_event(16, 0, 0, 0, 0) }
 function Key($k) { [U]::keybd_event($k, 0, 0, 0); [U]::keybd_event($k, 0, 2, 0) }
 function Away { Point ([int]($W / 2)) 200; Start-Sleep -m 700 }
+# An app that closes keeps its icon for a moment, and then the others move up.
+# Anything that goes by where icons are has to wait for that.
+function Settle($closed) {
+  if ($closed) { Wait { (Report) -notmatch "(?m)^running  $closed" } 10000 | Out-Null }
+  $same = 0; $was = ''; $t = [Diagnostics.Stopwatch]::StartNew()
+  while ($same -lt 12 -and $t.ElapsedMilliseconds -lt 12000) { Start-Sleep -m 120; $b = Bar; $now = "$($b.L) $($b.R)"; if ($now -eq $was) { $same++ } else { $same = 0; $was = $now } }
+}
 # Middle of the nth icon at rest, 52px icons with a 7px gap at 100% scaling.
 function Icon($n) { (Bar).L + 7 + 59 * $n + 29 }
 # The newest running app sits just left of the line, itself followed by four icons.

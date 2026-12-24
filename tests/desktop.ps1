@@ -52,7 +52,7 @@ Up; Start-Sleep -m 700
 Check 'dropping a running app among the pins keeps it' ((Pins) -eq $pins + 1)
 Check 'and puts it where it was dropped' ((Names)[1] -eq $first)
 Away; Shot 'pinned'
-Get-Process notepad | Stop-Process; Start-Sleep 1
+Get-Process notepad | Stop-Process; Start-Sleep 1; Settle '.*Notepad'
 $x = Icon 1
 Glide ($W / 2) 200 $x $y; Down; Glide $x $y $x ($H - 330); Start-Sleep -m 300; Shot 'dragged-out'; Up; Start-Sleep -m 700
 Check 'dragging it off removes it' ((Pins) -eq $pins)
@@ -80,7 +80,7 @@ Shot 'made-way'
 [U]::ShowWindow($win, 9) | Out-Null
 Check 'then comes back' (Wait { (Bar).B - (Bar).T -gt 60 } 3000)
 Edit 'hiding = "smart"' 'hiding = "never"'
-Get-Process notepad | Stop-Process; Start-Sleep 1
+Get-Process notepad | Stop-Process; Start-Sleep 1; Settle '.*Notepad'
 
 'Launching'
 $x = Icon (1 + (Names).IndexOf('File Explorer'))
