@@ -99,6 +99,8 @@ Pretend 2 18; Start-Sleep -m 700; Shot 'island-low'; Start-Sleep 4
 Set-Content "$env:TEMP\play" 1
 Check 'it notices music' (Wait { (Report) -match 'Paper Lanterns' } 10000); Start-Sleep -m 600; Shot 'island-song'
 Start-Sleep 5; Check 'and stays a little wider while it plays' (((Island).R - (Island).L) -in 150..200); Shot 'island-playing'
+# The bar is drawn anew then, and must not end up on top of the island.
+Pretend 3 0; Start-Sleep -m 500
 Press ($W / 2) 14; Check 'a click opens the player' (Wait { (Tall (Island)) -ge 130 } 3000); Start-Sleep 1; Shot 'island-music'
 $cpu = $dock.TotalProcessorTime; Start-Sleep 3; $dock.Refresh(); "    with the player open: $([int]($dock.TotalProcessorTime - $cpu).TotalMilliseconds)ms of CPU in 3s"
 Away; Set-Content "$env:TEMP\pause" 1; Check 'and rests once it is paused' (Wait { ((Island).R - (Island).L) -lt 110 } 6000)

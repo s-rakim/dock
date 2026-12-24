@@ -1233,6 +1233,9 @@ impl Dock {
             unsafe {
                 let at = (m.left, m.top, width as i32, height as i32);
                 let _ = SetWindowPos(self.bar.hwnd, Some(HWND_TOPMOST), at.0, at.1, at.2, at.3, SWP_NOACTIVATE);
+                // That puts it on top of the island, which could no longer be clicked.
+                let stay = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = SetWindowPos(self.island.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, stay);
             }
         }
         if self.bar_grip.is_none() && !self.reserve_later {
@@ -2953,6 +2956,13 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         MSG_TASKBAR => {
             // Explorer writes its shortcuts and its list one after the other.
             SetTimer(Some(h), TIMER_TASKBAR, 800, None);
+        }
+        // As after a tray icon has changed.
+        MSG_PRETEND if wp.0 == 3 => {
+            with(|d| {
+                d.bar.shown = None;
+                d.sync_bar()
+            });
         }
         MSG_PRETEND => {
             with(|d| {

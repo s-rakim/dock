@@ -14,6 +14,7 @@ If you have 1.2.0 or later, it updates itself. Otherwise **download `Dock.exe`**
 - The dock stayed hidden behind windows that are always on top
 - Store apps such as WhatsApp sat on a blue square on Windows 10
 - Frosted glass was a solid bar on Windows 10. Now it is glass
+- The island sometimes ignored clicks after a tray icon had changed
 - Some apps only showed up on the dock once another window opened or closed
 - On Windows 10, Wi-Fi and sound open their own panels instead of the Action Center
 
