@@ -3,18 +3,14 @@
 param([string]$Exe, [string]$Out = 'shots')
 . "$PSScriptRoot\common.ps1"
 
-$dock = Start-Process $Exe -PassThru
+$dock = Start-Process $Exe -ArgumentList '--portable' -PassThru
 Wait { [U]::IsWindowVisible([U]::FindWindow('DockInput', [NullString]::Value)) } 10000 | Out-Null
 Away; Start-Sleep 2
 
 'Settings window'
-$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-New-Item $policy -Force | Out-Null; Set-ItemProperty $policy 'Dock.exe' '--remote-debugging-port=9333 --remote-allow-origins=*'
+Listen
 Start-Process $Exe -ArgumentList '--settings'
-$script:page = $null
-Wait { try { $script:page = (Invoke-RestMethod http://127.0.0.1:9333/json -TimeoutSec 2) | ? type -eq 'page' | select -First 1 } catch { }; $null -ne $script:page } 30000 | Out-Null
-$ws = New-Object Net.WebSockets.ClientWebSocket; $none = [Threading.CancellationToken]::None
-Check 'the settings window opens' ($null -ne $script:page)
+Check 'the settings window opens' (Attach)
 if (-not $script:page) {
   Shot 'no-settings'
   Get-CimInstance Win32_Process | ? { $_.Name -match 'Dock|webview' } | % { "    $($_.Name) $($_.CommandLine)".Substring(0, [math]::Min(400, "    $($_.Name) $($_.CommandLine)".Length)) }
@@ -23,26 +19,16 @@ if (-not $script:page) {
   Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-2) } -ErrorAction SilentlyContinue | % { $_.Message.Split("`n")[0] }
   exit 1
 }
-"    $($script:page.url.Substring(0, [math]::Min(60, $script:page.url.Length)))"
-if (-not $ws.ConnectAsync([Uri]$script:page.webSocketDebuggerUrl, $none).Wait(10000)) { throw 'no connection' }
-$script:id = 0
-# Runs JavaScript in the settings page and gives back what it returns.
-function Js($code) {
-  $script:id++
-  $m = @{ id = $script:id; method = 'Runtime.evaluate'; params = @{ expression = $code; awaitPromise = $true; returnByValue = $true } } | ConvertTo-Json -Depth 5 -Compress
-  $ws.SendAsync([ArraySegment[byte]][Text.Encoding]::UTF8.GetBytes($m), 'Text', $true, $none).Wait()
-  $buf = New-Object byte[] 65536
-  do { $text = ''; do { $got = $ws.ReceiveAsync([ArraySegment[byte]]$buf, $none); if (-not $got.Wait(10000)) { throw "no answer to: $code" }; $text += [Text.Encoding]::UTF8.GetString($buf, 0, $got.Result.Count) } until ($got.Result.EndOfMessage); $r = $text | ConvertFrom-Json } until ($r.id -eq $script:id)
-  if ($r.result.exceptionDetails) { Write-Host "    js: $($r.result.exceptionDetails.exception.description)" }
-  $r.result.result.value
-}
-$press = 'window.press = (q, t) => { const e = [...document.querySelectorAll(q)].find((e) => !t || e.textContent.includes(t)); e.click(); return !!e; };'
 Check 'and lists the icons on the dock' (Wait { (Js 'document.querySelectorAll(".icon canvas").length') -ge 8 } 20000)
-Js $press | Out-Null; Start-Sleep 1; Shot 'settings-icons'
+Start-Sleep 1; Shot 'settings-icons'
 Js 'press(".choice", "Dark")' | Out-Null
 Check 'choosing a style saves it' (Wait { (Get-Content $Config -Raw) -match 'icon_style = "dark"' } 3000)
 Start-Sleep 1; Shot 'style-dark'
-Js 'press(".choice", "Vivid")' | Out-Null; Start-Sleep 1; Shot 'style-vivid'
+# As a virus scanner would: for a moment nobody else may replace the file.
+$lock = [IO.File]::Open($Config, 'Open', 'Read', 'Read')
+Js 'press(".choice", "Vivid")' | Out-Null; Start-Sleep -m 400; $lock.Close()
+Check 'even while something else is reading the file' (Wait { (Get-Content $Config -Raw) -match 'icon_style = "vivid"' } 3000)
+Start-Sleep 1; Shot 'style-vivid'
 Js 'press(".choice", "Finder")' | Out-Null; Start-Sleep 1
 Js 'press(".icon", "Edge"); document.querySelector(".editor").scrollIntoView({ block: "end" })' | Out-Null; Start-Sleep -m 500
 Js '(async () => { const c = new OffscreenCanvas(300, 300), g = c.getContext("2d"); g.fillStyle = "#30d158"; g.beginPath(); g.arc(150, 150, 140, 0, 7); g.fill(); g.fillStyle = "#fff"; g.fillRect(130, 60, 40, 180); await usePicture(chosen, new File([await c.convertToBlob()], "mine.png", { type: "image/png" })); })()' | Out-Null
@@ -63,6 +49,10 @@ if ($found) { Js 'press(".found button")' | Out-Null; Check 'and chosen' (Wait {
 Glide ($W / 2) 200 ((Bar).R - 7 - 59 * 2 - 29) $y; Start-Sleep -m 600; Shot 'weather-label'; Click
 Check 'the weather opens a forecast' (Wait { $null -ne (Panel) } 2000)
 Start-Sleep -m 400; Shot 'forecast'; Away
+Js 'press("nav button", "General")' | Out-Null; Start-Sleep -m 500
+Js 'press(".push", "Check for Updates")' | Out-Null
+Check 'updates can be looked for' (Wait { (Js 'document.querySelector(".content-body").textContent') -match 'This is the latest|A new version is out' } 15000)
+Shot 'settings-general'
 $ws.Dispose(); [U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null
 Check 'closing the window ends it' (Wait { @(Get-CimInstance Win32_Process -Filter "Name = 'Dock.exe'" | ? CommandLine -match 'settings').Count -eq 0 } 6000)
 Remove-Item $policy -Force

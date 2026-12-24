@@ -1,6 +1,7 @@
 //! The dock: what is on it, how it moves and what happens when you touch it.
 
 use crate::{
+    apps, note,
     art::{self, Art},
     config::{self, Config, Degrees, Hiding, Pin, Place, Previews, StartIcon, Theme},
     ident::{self, Ident},
@@ -11,16 +12,18 @@ use crate::{
     render::{self, Bar, Cell, Palette, Panel, Renderer, Sprite, PANEL_MARGIN},
     settings, setup, shell, taskbar,
     tiles::{self, Own, Sky},
+    update,
     weather::{self, Weather},
     wins::{self, Win},
 };
 use std::{
     cell::RefCell,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
         mpsc::{channel, Receiver, Sender},
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::{
     core::{w, Result, PCWSTR},
@@ -28,7 +31,7 @@ use windows::{
         Foundation::*,
         Globalization::*,
         Graphics::{Direct2D::Common::D2D_RECT_F, Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::{GetLocalTime, GetTickCount}},
         UI::{
             Accessibility::*,
             Controls::WM_MOUSELEAVE,
@@ -43,6 +46,9 @@ use windows::{
 pub const MSG_APPBAR: u32 = WM_APP + 1;
 pub const MSG_QUIT: u32 = WM_APP + 2;
 pub const MSG_RELOAD: u32 = WM_APP + 7;
+pub const MSG_HAND_OVER: u32 = WM_APP + 10;
+const MSG_REPORT: u32 = WM_APP + 8;
+const MSG_TASKBAR: u32 = WM_APP + 9;
 const MSG_REPLY: u32 = WM_APP + 3;
 const MSG_REFRESH: u32 = WM_APP + 4;
 const MSG_CONCEAL: u32 = WM_APP + 5;
@@ -58,6 +64,8 @@ const TIMER_SECOND: usize = 2;
 const TIMER_MENU: usize = 3;
 const TIMER_BIN: usize = 4;
 const TIMER_RESERVE: usize = 5;
+const TIMER_GRACE: usize = 6;
+const TIMER_TASKBAR: usize = 7;
 
 // At 100% scaling.
 const PAD_TOP: f32 = 8.0;
@@ -67,6 +75,8 @@ const SEPARATOR: f32 = 15.0;
 
 const HOP: f32 = 0.62;
 const LINGER: f32 = 0.35;
+/// How long an app may be without windows before its icon goes.
+const GRACE: Duration = Duration::from_millis(700);
 
 // Documented but missing from the bindings.
 const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
@@ -126,12 +136,20 @@ struct Item {
     reading: bool,
     presence: f32,
     leaving: bool,
+    /// Since when it has had no windows.
+    empty: Option<Instant>,
     hop: Option<Hop>,
     /// Distance still to travel to its proper place.
     drift: (f32, f32),
 }
 
 enum Reply {
+    /// A new version is ready to be put in place.
+    Update(PathBuf),
+    /// A pin that turned out to live somewhere else now.
+    Moved { id: u32, pin: Pin, ident: Ident },
+    /// New on the taskbar: pins, and what to remember them by.
+    Taskbar { pins: Vec<Pin>, keys: Vec<String> },
     Weather { place: Place, found: Option<Weather> },
     Picture { id: u32, path: String, image: Option<Image> },
     App { id: u32, name: Option<String>, launch: Option<Pin>, image: Option<Image> },
@@ -243,6 +261,7 @@ pub struct Dock {
 
     weather: Option<(Place, Weather, Instant)>,
     weather_asked: Option<(Place, Instant)>,
+    update: Option<PathBuf>,
 
     input_rect: RECT,
     last: Instant,
@@ -323,7 +342,36 @@ fn local_time() -> String {
     shell::from_wide(&buf)
 }
 
+/// Has the running dock write down what it sees. Gives it a moment to do so.
+pub fn ask_for_report() {
+    let _ = std::fs::remove_file(config::report());
+    unsafe {
+        if let Ok(h) = FindWindowW(HOST_CLASS, None) {
+            let _ = PostMessageW(Some(h), MSG_REPORT, WPARAM(0), LPARAM(0));
+        }
+    }
+    for _ in 0..30 {
+        if config::report().exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Since anyone last touched the mouse or the keyboard.
+fn idle_for() -> Duration {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetLastInputInfo(&mut last);
+        Duration::from_millis(GetTickCount().wrapping_sub(last.dwTime) as u64)
+    }
+}
+
 fn is_windows_11() -> bool {
+    windows_build() >= 22000
+}
+
+fn windows_build() -> u32 {
     let mut buf = [0u16; 16];
     let mut size = 32u32;
     unsafe {
@@ -337,7 +385,7 @@ fn is_windows_11() -> bool {
             Some(&mut size),
         );
     }
-    shell::from_wide(&buf).parse::<u32>().is_ok_and(|b| b >= 22000)
+    shell::from_wide(&buf).parse().unwrap_or(0)
 }
 
 fn config_time() -> Option<SystemTime> {
@@ -391,6 +439,7 @@ impl Dock {
             aim: 0.0,
             weather: None,
             weather_asked: None,
+            update: None,
             input_rect: RECT::default(),
             last: Instant::now(),
             dirty: true,
@@ -424,6 +473,7 @@ impl Dock {
             reading: false,
             presence: 0.0,
             leaving: false,
+            empty: None,
             hop: None,
             drift: (0.0, 0.0),
         })
@@ -560,12 +610,19 @@ impl Dock {
         let mut it = self.make(Kind::App, &pin.name)?;
         it.pinned = true;
         it.ident = shell::identify(&pin);
-        let (id, tx, target) = (it.id, self.tx.clone(), pin.target.clone());
-        it.launch = Some(pin);
+        let (id, tx) = (it.id, self.tx.clone());
+        it.launch = Some(pin.clone());
         shell::background(move || {
-            let image = shell::icon(&target).or_else(shell::generic_icon);
-            let _ = tx.send(Reply::App { id, name: None, launch: None, image });
-            post(MSG_REPLY);
+            let mut pin = pin;
+            if let Some(p) = apps::mend(&pin) {
+                pin = p.clone();
+                let _ = tx.send(Reply::Moved { id, ident: shell::identify(&p), pin: p });
+                post(MSG_REPLY);
+            }
+            shell::watch_icon(&pin, |image| {
+                let _ = tx.send(Reply::App { id, name: None, launch: None, image: Some(image) });
+                post(MSG_REPLY);
+            });
         });
         Ok(it)
     }
@@ -660,12 +717,23 @@ impl Dock {
                     if let Some(n) = name {
                         it.name = n;
                     }
-                    if launch.is_some() {
-                        it.launch = launch;
+                    if let Some(l) = launch {
+                        note!("it is {} at {} {}", l.name, l.target, l.args);
+                        it.launch = Some(l);
                     }
                     it.art = Some(image.map_or(Art::Own(Own::Grid), Art::App));
                     self.paint(&[id])?;
                 }
+                Reply::Update(new) => self.update = Some(new),
+                Reply::Moved { id, pin, ident } => {
+                    if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                        it.ident = ident;
+                        it.launch = Some(pin);
+                        self.save_pins();
+                        post(MSG_REFRESH);
+                    }
+                }
+                Reply::Taskbar { pins, keys } => self.adopt_from_taskbar(pins, keys)?,
                 Reply::Weather { place, found } => {
                     if let Some(w) = found {
                         self.weather = Some((place, w, Instant::now()));
@@ -724,9 +792,11 @@ impl Dock {
         for win in wins::list() {
             let apps: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind == Kind::App).collect();
             let ids = apps.iter().map(|&i| (&self.items[i].ident, self.items[i].pinned));
-            match ident::best_match(ids, &win.ident) {
+            let now = apps.iter().position(|&i| self.items[i].wins.iter().any(|w| w.hwnd == win.hwnd));
+            match ident::best_match(ids, &win.ident, now) {
                 Some(n) => found[apps[n]].push(win),
                 None => {
+                    note!("new icon for {:x} {:?} {:?} {:?}", win.hwnd, win.title, win.ident.aumid, win.ident.exe);
                     let it = self.running_item(&win)?;
                     let at = self.items.iter().position(|i| i.kind == Kind::Line).unwrap_or(self.items.len());
                     self.items.insert(at, it);
@@ -741,16 +811,67 @@ impl Dock {
             found.iter().flatten().any(|w| wins::bounds(w.hwnd).is_some_and(hits))
         };
         self.dirty |= was != self.covered;
+        let mut waiting = false;
         for (it, wins) in self.items.iter_mut().zip(found) {
             if it.kind == Kind::App {
                 it.wins = wins;
-                it.leaving = !it.pinned && it.wins.is_empty();
+                if !it.wins.is_empty() || it.pinned {
+                    it.empty = None;
+                    it.leaving = false;
+                } else {
+                    // Between a splash screen and the window it announces there
+                    // may be nothing at all. Give the app a moment.
+                    let since = *it.empty.get_or_insert_with(Instant::now);
+                    it.leaving = since.elapsed() >= GRACE;
+                    waiting |= !it.leaving;
+                }
             }
+        }
+        if waiting {
+            unsafe { SetTimer(Some(wins::hwnd(HOST.load(Relaxed))), TIMER_GRACE, GRACE.as_millis() as u32 + 30, None) };
         }
         self.fullscreen = wins::foreground_is_fullscreen(self.monitor);
         self.follow_windows()?;
         self.sync_pictures()?;
         self.fit()
+    }
+
+    /// Anything pinned to the taskbar since belongs here too.
+    fn look_at_taskbar(&self) {
+        let (seen, have, tx) = (self.cfg.taskbar.clone(), self.cfg.pins.clone(), self.tx.clone());
+        shell::background(move || {
+            let (pins, keys) = shell::new_taskbar_pins(&seen, &have);
+            if !keys.is_empty() {
+                let _ = tx.send(Reply::Taskbar { pins, keys });
+                post(MSG_REPLY);
+            }
+        });
+    }
+
+    fn adopt_from_taskbar(&mut self, pins: Vec<Pin>, keys: Vec<String>) -> Result<()> {
+        for pin in pins {
+            note!("new on the taskbar: {} at {}", pin.name, pin.target);
+            let ident = shell::identify(&pin);
+            // Already running: that icon stays and becomes the pin.
+            let running = |i: &Item| i.kind == Kind::App && !i.pinned && ident.score(&i.ident) > 0;
+            if let Some(it) = self.items.iter_mut().find(|i| running(i)) {
+                it.pinned = true;
+                it.ident = ident;
+                it.name = pin.name.clone();
+                it.launch = Some(pin);
+            } else {
+                let it = self.pin_item(pin)?;
+                self.items.push(it);
+            }
+        }
+        self.group_pins();
+        self.save_pins();
+        self.change(|c| {
+            c.taskbar.extend(keys);
+            c.taskbar.sort();
+            c.taskbar.dedup();
+        });
+        self.refresh()
     }
 
     fn save_pins(&mut self) {
@@ -949,6 +1070,7 @@ impl Dock {
         self.items.retain(|it| {
             let keep = !it.leaving || it.presence > 0.02;
             if !keep {
+                note!("icon gone: {}", it.name);
                 gfx.remove(&it.sprite);
             }
             keep
@@ -1461,7 +1583,13 @@ impl Dock {
     fn launch(&mut self, i: usize) {
         let it = &mut self.items[i];
         if let Some(l) = &it.launch {
-            shell::open(&l.target, &l.args);
+            let (id, tx, pinned) = (it.id, self.tx.clone(), it.pinned);
+            shell::start(l, "", move |pin| {
+                if pinned {
+                    let _ = tx.send(Reply::Moved { id, ident: shell::identify(&pin), pin });
+                    post(MSG_REPLY);
+                }
+            });
             if self.cfg.bounce {
                 it.hop = Some(Hop { since: Instant::now(), until_more_than: Some(it.wins.len()) });
             }
@@ -1640,7 +1768,9 @@ impl Dock {
                 c.size = s as f32;
             }),
             (Action::ToggleLogin, _) => {
-                let _ = if setup::opens_at_login() { setup::forget_login() } else { setup::install() };
+                let on = !setup::opens_at_login();
+                let _ = setup::set_login(on);
+                self.change(|c| c.open_at_login = on);
             }
             (Action::Settings, _) => settings::open(None),
             (Action::Icon, Some(i)) => settings::open(Some(&self.items[i].key())),
@@ -1711,6 +1841,30 @@ impl Dock {
             self.weather = None;
             self.show_weather()?;
         }
+        // Soon after starting, then every six hours.
+        if self.seconds % (6 * 3600) == 90 && self.cfg.auto_update && self.update.is_none() {
+            let tx = self.tx.clone();
+            shell::background(move || {
+                if let Some(new) = update::look(update::current()).ok().flatten().and_then(|r| update::fetch(&r)) {
+                    let _ = tx.send(Reply::Update(new));
+                    post(MSG_REPLY);
+                }
+            });
+        }
+        // Changing over takes a second. Do it when nobody is there to notice.
+        if self.cfg.auto_update && !self.fullscreen && !self.menu_open && idle_for() > Duration::from_secs(180) {
+            if let Some(new) = self.update.take() {
+                note!("putting the new version in place");
+                setup::close_settings();
+                let _ = setup::apply(&new);
+            }
+        }
+        if self.seconds == 30 {
+            setup::sweep();
+        }
+        if self.seconds == 45 {
+            self.look_at_taskbar();
+        }
         if self.seconds % 5 == 0 {
             self.refresh()?;
         }
@@ -1748,6 +1902,23 @@ impl Dock {
             self.relayout()?;
         }
         Ok(())
+    }
+
+    /// Everything needed to see from afar what is wrong with an icon.
+    fn report(&self) {
+        let mut out = vec![format!("Dock {}, Windows build {}, {}", env!("CARGO_PKG_VERSION"), windows_build(), std::env::consts::ARCH)];
+        out.push("\r\nICONS".into());
+        for it in self.items.iter().filter(|i| i.kind == Kind::App) {
+            let l = it.launch.clone().unwrap_or_default();
+            let state = if it.pinned { "pinned " } else { "running" };
+            out.push(format!("{state}  {}  [{}]  {} {}", it.name, it.key(), l.target, l.args));
+            for w in &it.wins {
+                out.push(format!("         {:x} {:?} {:?} {:?}", w.hwnd, w.title, w.ident.aumid, w.ident.exe));
+            }
+        }
+        out.push(format!("\r\nTASKBAR\r\n{}", shell::taskbar_report()));
+        out.push(format!("\r\nLOG\r\n{}", crate::log::all()));
+        let _ = std::fs::write(config::report(), out.join("\r\n"));
     }
 
     fn shutdown(&mut self) {
@@ -1904,6 +2075,14 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let _ = KillTimer(Some(h), TIMER_BIN);
                 with(|d| d.check_bin());
             }
+            TIMER_GRACE => {
+                let _ = KillTimer(Some(h), TIMER_GRACE);
+                with(Dock::refresh);
+            }
+            TIMER_TASKBAR => {
+                let _ = KillTimer(Some(h), TIMER_TASKBAR);
+                with(|d| d.look_at_taskbar());
+            }
             TIMER_RESERVE => {
                 let _ = KillTimer(Some(h), TIMER_RESERVE);
                 with(|d| {
@@ -1926,6 +2105,13 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         },
         MSG_REPLY => {
             with(Dock::receive);
+        }
+        MSG_TASKBAR => {
+            // Explorer writes its shortcuts and its list one after the other.
+            SetTimer(Some(h), TIMER_TASKBAR, 800, None);
+        }
+        MSG_REPORT => {
+            with(|d| d.report());
         }
         MSG_RELOAD => {
             with(Dock::reload);
@@ -1958,6 +2144,11 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if wp.0 != 0 => {
             with(Dock::shutdown);
+        }
+        MSG_HAND_OVER => {
+            // The taskbar stays hidden, and so does the note of how it was before.
+            with(|d| d.reserve.clear());
+            PostQuitMessage(taskbar::HANDED_OVER);
         }
         MSG_QUIT => {
             with(Dock::shutdown);
@@ -2038,7 +2229,8 @@ fn create(class: PCWSTR, proc: WNDPROC, ex: WINDOW_EX_STYLE) -> Result<HWND> {
     }
 }
 
-pub fn run() -> Result<()> {
+/// Gives the code to end the process with.
+pub fn run(crashes: u32) -> Result<i32> {
     unsafe {
         let base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED;
         let host = create(HOST_CLASS, Some(host_proc), WS_EX_TOOLWINDOW)?;
@@ -2062,7 +2254,8 @@ pub fn run() -> Result<()> {
                 Config::default()
             }
             None => {
-                let mut c = Config { pins: shell::taskbar_pins(), ..Default::default() };
+                let (taskbar, pins) = shell::taskbar_pins(&[]).into_iter().unzip();
+                let mut c = Config { pins, taskbar, ..Default::default() };
                 if c.pins.is_empty() {
                     c.pins = shell::starter_pins();
                 }
@@ -2074,7 +2267,10 @@ pub fn run() -> Result<()> {
 
         let mut dock = Dock::new(host, input, canvas, pane, cfg)?;
         // Only now that there is something to put in its place.
-        taskbar::spawn_guard();
+        taskbar::spawn_guard(crashes);
+        if crashes > 0 {
+            note!("back after a crash, {crashes} in a row");
+        }
         taskbar::hide();
         dock.relayout()?;
         dock.populate()?;
@@ -2090,6 +2286,10 @@ pub fn run() -> Result<()> {
         watch_taskbar();
         watch_moves(with(|d| d.cfg.hiding == Hiding::Smart).unwrap_or(false));
         shell::watch_bin(host, MSG_BIN);
+        shell::watch_taskbar_pins(host, MSG_TASKBAR);
+        // Whatever was pinned while the dock wasn't running. Right after signing
+        // in, Windows needs a while to know its own Store apps, so ask twice.
+        post(MSG_TASKBAR);
         SetTimer(Some(host), TIMER_SECOND, 1000, None);
 
         let mut msg = MSG::default();
@@ -2099,7 +2299,7 @@ pub fn run() -> Result<()> {
                     // Left alone, this would be torn down while the process is
                     // unloading, where graphics drivers are known to deadlock.
                     std::mem::forget(DOCK.take());
-                    return Ok(());
+                    return Ok(msg.wParam.0 as i32);
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

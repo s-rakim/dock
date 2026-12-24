@@ -6,7 +6,7 @@ use windows::{
 };
 
 /// No answer worth having is longer than this.
-const LIMIT: usize = 256 * 1024;
+const LIMIT: usize = 512 * 1024;
 
 struct Handle(*mut c_void);
 
@@ -26,6 +26,17 @@ impl Drop for Handle {
 
 /// Fetches a page over HTTPS, through whatever proxy Windows uses. Blocks.
 pub fn get(host: &str, path: &str) -> Option<String> {
+    String::from_utf8(fetch(host, path, LIMIT)?).ok()
+}
+
+/// Fetches a file of no more than `limit` bytes. Redirects are followed, but
+/// never to anything less than HTTPS.
+pub fn download(url: &str, limit: usize) -> Option<Vec<u8>> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    fetch(host, &format!("/{path}"), limit)
+}
+
+fn fetch(host: &str, path: &str, limit: usize) -> Option<Vec<u8>> {
     unsafe {
         let session = Handle::new(WinHttpOpen(
             w!("Dock"),
@@ -67,10 +78,10 @@ pub fn get(host: &str, path: &str) -> Option<String> {
             let mut read = 0;
             WinHttpReadData(request.0, chunk.as_mut_ptr() as _, chunk.len() as u32, &mut read).ok()?;
             if read == 0 {
-                return String::from_utf8(body).ok();
+                return Some(body);
             }
             body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() > LIMIT {
+            if body.len() > limit {
                 return None;
             }
         }

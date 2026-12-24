@@ -3,12 +3,12 @@
 use crate::ident::Ident;
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, mem::size_of};
 use windows::{
-    core::{w, BOOL, HSTRING, PWSTR},
+    core::{s, w, BOOL, HSTRING, PCSTR, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Dwm::*,
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
-        System::{Com::CoTaskMemFree, Com::StructuredStorage::*, Threading::*},
+        System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Com::CoTaskMemFree, Com::StructuredStorage::*, Threading::*},
         UI::{
             Shell::PropertiesSystem::*,
             WindowsAndMessaging::*,
@@ -63,7 +63,6 @@ fn listed(h: HWND) -> bool {
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
         cloaked == 0
             && GetPropW(h, w!("ITaskList_Deleted")).is_invalid()
-            && GetWindowTextLengthW(h) > 0
             && !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow")
     }
 }
@@ -83,6 +82,13 @@ pub fn text(value: &PROPVARIANT) -> Option<String> {
         CoTaskMemFree(Some(p.0 as _));
         s.filter(|s| !s.is_empty())
     }
+}
+
+/// The exe behind a window.
+pub fn program_of(h: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    process(pid).0
 }
 
 type Process = (Option<String>, Option<String>);
@@ -106,6 +112,25 @@ fn process(pid: u32) -> Process {
 
 thread_local! {
     static PROCESSES: RefCell<HashMap<u32, Process>> = RefCell::default();
+    /// The app ID each window gave, with the process it belongs to: handles get
+    /// used again. Being in here also means the window has had a title.
+    static WINDOWS: RefCell<HashMap<isize, (u32, Option<String>)>> = RefCell::default();
+}
+
+/// While a program doesn't answer, Windows hides its window and shows a picture
+/// of it in one of its own. These lead from one to the other. Undocumented, but
+/// there since Vista, and doing without only means what Windows shows is ignored.
+fn stand_in(name: PCSTR, h: HWND) -> Option<HWND> {
+    unsafe {
+        let user = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let f: extern "system" fn(HWND) -> HWND = std::mem::transmute(GetProcAddress(user, name)?);
+        Some(f(h)).filter(|h| !h.is_invalid())
+    }
+}
+
+/// The window to act on: a stuck one can't do anything itself.
+fn within_reach(h: isize) -> HWND {
+    stand_in(s!("GhostWindowFromHungWindow"), hwnd(h)).unwrap_or(hwnd(h))
 }
 
 /// Front to back.
@@ -123,29 +148,48 @@ pub fn list() -> Vec<Win> {
     }
     let own = std::process::id();
     let mut alive = HashMap::new();
-    let wins = handles
-        .into_iter()
-        .filter_map(|h| {
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            if pid == own {
-                return None;
-            }
-            let known = PROCESSES.with_borrow(|c| c.get(&pid).cloned());
-            let (exe, package) = known.unwrap_or_else(|| process(pid));
-            alive.insert(pid, (exe.clone(), package.clone()));
-            let aumid = window_aumid(h).or(package);
-            Some(Win {
-                hwnd: h.0 as isize,
-                title: title(h),
-                ident: Ident::new(aumid.clone(), exe.clone()),
-                exe,
-                aumid,
-            })
-        })
-        .collect();
-    // Dropping the dead ones keeps a recycled pid from inheriting an old name.
+    let mut known = HashMap::new();
+    let mut wins = vec![];
+    for mut h in handles {
+        if class(h) == "Ghost" {
+            // Still the same app, however little it says.
+            let Some(real) = stand_in(s!("HungWindowFromGhostWindow"), h) else { continue };
+            h = real;
+        }
+        if known.contains_key(&(h.0 as isize)) {
+            continue;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == own {
+            continue;
+        }
+        let key = h.0 as isize;
+        let before = WINDOWS.with_borrow(|w| w.get(&key).filter(|w| w.0 == pid).cloned());
+        let title = title(h);
+        // Windows without a title aren't meant to be seen. But some blank theirs
+        // for a moment, and that is no reason to take the icon away.
+        if title.is_empty() && before.is_none() {
+            continue;
+        }
+        let process = PROCESSES.with_borrow(|c| c.get(&pid).cloned()).unwrap_or_else(|| process(pid));
+        alive.insert(pid, process.clone());
+        let (exe, package) = process;
+        // Once a window has said what it is, a busy moment doesn't unsay it.
+        let said = window_aumid(h).or(before.and_then(|b| b.1));
+        let aumid = said.clone().or(package);
+        let ident = Ident::new(aumid.clone(), exe.clone());
+        // A Store app's window is there before the app has moved in. Until then
+        // there is no telling whose it is.
+        if ident == Ident::default() {
+            continue;
+        }
+        known.insert(key, (pid, said));
+        wins.push(Win { hwnd: key, title, ident, exe, aumid });
+    }
+    // Dropping the dead ones keeps a recycled number from inheriting an old name.
     PROCESSES.set(alive);
+    WINDOWS.set(known);
     wins
 }
 
@@ -162,7 +206,7 @@ pub fn relaunch(h: isize) -> Option<(String, Option<String>)> {
 }
 
 pub fn activate(h: isize) {
-    let h = hwnd(h);
+    let h = within_reach(h);
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
@@ -173,13 +217,13 @@ pub fn activate(h: isize) {
 
 pub fn minimize(h: isize) {
     unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        let _ = PostMessageW(Some(within_reach(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
     }
 }
 
 pub fn close(h: isize) {
     unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        let _ = PostMessageW(Some(within_reach(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
     }
 }
 

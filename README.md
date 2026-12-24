@@ -2,17 +2,21 @@
 
 # Dock
 
-Hides the Windows taskbar and puts a Mac-style dock in its place. One file, no installer, nothing to set up. Quit it and your taskbar is back exactly as it was.
+Hides the Windows taskbar and puts a Mac-style dock in its place. One file, no installer, nothing to set up, and it keeps itself up to date. Quit it and your taskbar is back exactly as it was.
 
 ![The dock with the pointer resting on Notepad, showing its window](assets/screenshot.png)
 
 ## Running it
 
-Download [Dock.exe](https://github.com/s-rakim/dock/releases/latest/download/Dock.exe) and open it. (There is also a [native build for ARM PCs](https://github.com/s-rakim/dock/releases/latest/download/Dock_ARM64.exe), such as Snapdragon laptops. It won't open on any other.) The apps pinned to your taskbar move over on first run.
+Download [Dock.exe](https://github.com/s-rakim/dock/releases/latest/download/Dock.exe) and open it. (There is also a [native build for ARM PCs](https://github.com/s-rakim/dock/releases/latest/download/Dock_ARM64.exe), such as Snapdragon laptops. It won't open on any other.) The apps pinned to your taskbar move over, and so does anything you pin there later.
 
 The file isn't signed, so SmartScreen will object the first time: **More info**, then **Run anyway**.
 
-To keep it, right-click the line near the right end of the dock and tick **Open at Login**. That copies the program to `%LOCALAPPDATA%\Programs\Dock` and adds it to Installed apps, which is also where you uninstall it.
+It copies itself to `%LOCALAPPDATA%\Programs\Dock` and starts with Windows from then on, so you can delete the download. If you don't want that, right-click the line near the right end of the dock and untick **Open at Login**. To remove it altogether, look for Dock under Installed apps. `Dock.exe --portable` runs it from where it is and changes nothing about how Windows starts.
+
+### Updates
+
+Every six hours the dock asks GitHub whether there is a new release. If so, it downloads it, compares its checksum with the one GitHub lists, and changes over once you have been away from the mouse and keyboard for three minutes, or the next time you sign in. You can also look for one yourself, or switch this off, in the settings under **General**.
 
 Made for Windows 11. It should run on Windows 10 1903 or later, with a solid background instead of frosted glass, but that is untested.
 
@@ -53,7 +57,9 @@ It is all kept in `%APPDATA%\Dock\config.toml`, which you can edit by hand too.
 
 ## If something goes wrong
 
-A second, idle copy of the program waits in the background and restores the taskbar if the dock crashes or gets killed. If you ever do end up without one, run `Dock.exe --restore`, or restart Windows Explorer from Task Manager.
+A second, idle copy of the program waits in the background. If the dock crashes, it restores the taskbar and starts the dock again, up to three times in a row. If you end the dock from Task Manager, you just get the taskbar back. If you ever do end up without one, run `Dock.exe --restore`, or restart Windows Explorer from Task Manager.
+
+If an icon is wrong or won't open, **Show Report** in the settings, under General, writes down what the dock knows about every app and what happened lately. Nothing is sent anywhere. It does list window titles, so read it before you share it.
 
 ## Building
 
@@ -61,6 +67,6 @@ A second, idle copy of the program waits in the background and restores the task
 cargo build --release
 ```
 
-Rust 1.85 or newer. Every push is built for x64 and ARM, then [run on a real desktop](tests/desktop.ps1): the script clicks and drags its way around the dock, crashes it, and checks the taskbar comes back. When the version in `Cargo.toml` is new, the result is published as a release.
+Rust 1.85 or newer. Every push is built for x64 and ARM, then [run on a real desktop](tests): the scripts click and drag their way around the dock, open awkward apps, restart Windows Explorer, install an update, crash it, and check the taskbar comes back. When the version in `Cargo.toml` is new, the result is published as a release.
 
 MIT licensed. The icon tiles and the look of the settings window are adapted from [Muelle](https://github.com/crafter-station/muelle), also MIT; see [THIRD-PARTY.md](THIRD-PARTY.md). Not affiliated with Apple or Microsoft.

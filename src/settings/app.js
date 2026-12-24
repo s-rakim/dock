@@ -8,6 +8,8 @@ const state = { config: null, accent: "#0a84ff", login: false, fahrenheit: false
 let page = "icons", chosen = null, problem = "", armed = 0;
 /** The city search: nothing yet, "…" while looking, a list, or what went wrong. */
 let cities = null;
+/** The search for a new version: nothing yet, "…" while busy, a version, or how it ended. */
+let update = { text: "" };
 
 const COLORS = ["#ffffff", "#3a3a3c", "#ff453a", "#ff9f0a", "#ffd60a", "#30d158", "#40c8e0", "#0a84ff", "#bf5af2", "#ff375f"];
 // Section icons in the manner of Muelle's: a white glyph on a lit tile.
@@ -264,12 +266,19 @@ const views = {
   },
 
   general: () => [
-    card("", row("Open at login", null, toggle("Open at login", state.login, (on) => send("login", { on })))),
+    card("", row("Open at login", "So the dock is there when you start your computer.", toggle("Open at login", state.login, (on) => send("login", { on })))),
+    card("Updates",
+      row(`Version ${state.version}`, update.text, update.newer
+        ? h("button.push.push-primary", { disabled: update.busy, onclick: () => { update = { ...update, busy: true, text: "Updating…" }; send("update", { what: "install" }); render(); } }, `Update to ${update.newer}`)
+        : h("button.push", { disabled: update.busy, onclick: () => { update = { busy: true, text: "Checking…" }; send("update", { what: "check" }); render(); } }, "Check for Updates")),
+      row("Update automatically", "New versions are fetched from GitHub and put in place while you are away.", toggle("Update automatically", state.config.auto_update, (auto_update) => set({ auto_update })))),
     card("",
       row("Settings file", "Everything here, and your pinned apps, in plain text.", h("button.push", { onclick: () => send("open", { what: "file" }) }, "Open")),
       row("Restore defaults", "Your pinned apps stay.", armed
         ? h("button.push.push-danger", { onclick: () => { armed = 0; send("reset"); } }, "Restore")
         : h("button.push", { onclick: () => { armed = setTimeout(() => { armed = 0; render(); }, 4000); render(); } }, "Restore…"))),
+    card("", row("Something wrong?", "Writes down which icons there are, what they open and what happened lately. It lists your apps and window titles, so look it over before you send it to anyone.",
+      h("button.push", { onclick: () => send("open", { what: "report" }) }, "Show Report"))),
     card("", row("Dock on GitHub", "The look of this window and the icon tiles are adapted from Muelle by Crafter Station.", h("button.push", { onclick: () => send("open", { what: "project" }) }, "Open"))),
   ],
 };
@@ -315,7 +324,7 @@ function render() {
 host.addEventListener("message", ({ data: m }) => {
   if (m.type === "state") {
     // What is being dragged right now is newer than what was just saved.
-    Object.assign(state, { config: { ...m.config, ...waiting }, accent: m.accent, login: m.login, fahrenheit: m.fahrenheit });
+    Object.assign(state, { config: { ...m.config, ...waiting }, accent: m.accent, login: m.login, fahrenheit: m.fahrenheit, version: m.version });
     $("#version").textContent = m.version;
     document.documentElement.classList.toggle("solid", m.solid);
     if (!document.activeElement?.matches("input:active, .text")) render();
@@ -330,6 +339,9 @@ host.addEventListener("message", ({ data: m }) => {
   } else if (m.type === "cities") {
     cities = m.problem ?? (m.list === null ? "The search isn't answering. Are you online?" : m.list.length ? m.list : "No place by that name.");
     render();
+  } else if (m.type === "update") {
+    update = { newer: m.newer, text: m.failed ? "That didn't work. Are you online?" : m.newer ? "A new version is out." : "This is the latest." };
+    if (page === "general") render();
   } else if (m.type === "problem") {
     problem = m.text;
     render();

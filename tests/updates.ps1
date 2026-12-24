@@ -1,0 +1,104 @@
+# Moving in, being there after a restart, updating in place, and coming back
+# from a crash, all as somebody's own installed dock would.
+# Usage: tests\updates.ps1 -Exe Dock.exe -Out shots
+param([string]$Exe, [string]$Out = 'shots')
+. "$PSScriptRoot\common.ps1"
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Crash {
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool i, int pid);
+  [DllImport("kernel32.dll")] static extern IntPtr CreateRemoteThread(IntPtr p, IntPtr s, IntPtr z, IntPtr f, IntPtr a, uint c, IntPtr t);
+  // Has the process run code where there is none.
+  public static void Now(int pid) { CreateRemoteThread(OpenProcess(0x1fffff, false, pid), IntPtr.Zero, IntPtr.Zero, (IntPtr)16, IntPtr.Zero, 0, IntPtr.Zero); }
+}
+'@
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+# Windows would ask whether to open something from the internet, and wait.
+function Download { $i = New-Object Diagnostics.ProcessStartInfo $down; $i.UseShellExecute = $false; [Diagnostics.Process]::Start($i) | Out-Null }
+Remove-Item "$env:APPDATA\Dock", "$env:LOCALAPPDATA\Dock" -Recurse -Force -ErrorAction SilentlyContinue
+$downloads = "$env:TEMP\Downloads test"; New-Item -ItemType Directory -Force $downloads | Out-Null
+Copy-Item $Exe "$downloads\Dock.exe"; $down = "$downloads\Dock.exe"
+Set-Content $down -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
+
+'Opening the download'
+Download
+Check 'the dock comes up' (Wait { Alive } 15000)
+Check 'from a place of its own' ((Docks)[0].ExecutablePath -eq $installed)
+Check 'which Windows will start again' ((Get-ItemProperty $run).Dock -eq "`"$installed`"")
+Check 'without asking about it every time' (-not (Get-Item $installed -Stream Zone.Identifier -ErrorAction SilentlyContinue))
+$first = (Docks)[0].ProcessId
+Download
+Check 'opening it once more shows the settings' (Wait { [U]::IsWindowVisible([U]::FindWindow('DockSettings', [NullString]::Value)) } 15000)
+Check 'and leaves the dock alone' ((Docks)[0].ProcessId -eq $first)
+[U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null
+
+'A restart'
+# Everything goes at once, then Windows starts what is on its list, possibly
+# before there is a taskbar.
+Get-Process Dock | Stop-Process -Force; Stop-Process -Name explorer -Force; Start-Sleep -m 300
+$line = (Get-ItemProperty $run).Dock.Trim('"')
+Start-Process $line
+Wait { [U]::FindWindow('Shell_TrayWnd', [NullString]::Value) -ne 0 } 8000 | Out-Null
+if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer }
+# The ARM machines take the chance to ask about privacy again.
+Start-Sleep 2; Get-Process WWAHost, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+Check 'the dock is there again' (Wait { Alive } 30000)
+Start-Sleep 4; Check 'and the taskbar stays away' (Alive); Shot 'restarted'
+Check 'with its space kept free' (Wait { (Work).B -eq $H - 83 } 5000)
+
+'An update'
+$new = "$env:TEMP\new Dock.exe"; $bytes = [IO.File]::ReadAllBytes($Exe) + [byte[]](1..64); [IO.File]::WriteAllBytes($new, $bytes)
+$hash = (Get-FileHash $new).Hash; $before = (Docks)[0].ProcessId
+Start-Process $installed -ArgumentList '--apply', "`"$new`""
+# How much of it is on the screen, at most: hidden automatically, it leaves a
+# sliver of two pixels at the edge.
+$looks = $most = 0; $t = [Diagnostics.Stopwatch]::StartNew()
+while ($t.ElapsedMilliseconds -lt 7000) {
+  $looks++; $r = New-Object RECT; $bar = [U]::FindWindow('Shell_TrayWnd', [NullString]::Value)
+  if ([U]::IsWindowVisible($bar)) { [U]::GetWindowRect($bar, [ref]$r) | Out-Null; $most = [math]::Max($most, $H - $r.T) }
+  Start-Sleep -m 15
+}
+Check 'the new version takes over' ((Alive) -and (Docks)[0].ProcessId -ne $before -and (Get-FileHash $installed).Hash -eq $hash)
+Check "without the taskbar showing up in between ($most pixels of it in $looks looks)" ($most -le 2)
+Start-Sleep 28
+Check 'and leaves nothing of the old one' (Wait { @(Get-ChildItem (Split-Path $installed)).Count -eq 1 } 15000)
+$fetch = Start-Process $installed -ArgumentList '--fetch-update', '0.1.0' -PassThru; $fetch.WaitForExit(60000) | Out-Null
+$got = "$env:LOCALAPPDATA\Dock\Update\Dock.exe"
+Check 'the latest release can be fetched from GitHub and is genuine' ($fetch.ExitCode -eq 0 -and (Test-Path $got))
+if (Test-Path $got) { "    $((Get-Item $got).VersionInfo.FileVersion), $((Get-FileHash $got).Hash)" }
+$fetch = Start-Process $installed -ArgumentList '--fetch-update', '999.0' -PassThru; $fetch.WaitForExit(60000) | Out-Null
+Check 'and is left alone when it is not newer' ($fetch.ExitCode -eq 1)
+
+'A crash'
+$before = (Docks)[0].ProcessId; [Crash]::Now($before)
+Check 'the dock comes back by itself' (Wait { (Alive) -and (Docks)[0].ProcessId -ne $before } 30000)
+$before = (Docks)[0].ProcessId; Stop-Process -Id $before -Force; Start-Sleep 4
+Check 'but not when it was ended on purpose' ((Docks).Count -eq 0 -and (Tray))
+
+'Not at login'
+(Get-Content $Config -Raw) -replace 'open_at_login = true', 'open_at_login = false' | Set-Content $Config -NoNewline -Encoding ascii
+Remove-ItemProperty $run Dock
+Download
+Check 'it stays where it is' ((Wait { Alive } 15000) -and (Docks)[0].ExecutablePath -eq $down)
+Check 'and off the list' (-not (Get-ItemProperty $run).Dock)
+Run $installed '--quit'; Start-Sleep 1
+
+'Coming from the published version'
+(Get-Content $Config -Raw) -replace 'open_at_login = false', 'open_at_login = true' | Set-Content $Config -NoNewline -Encoding ascii
+$published = "$downloads\old"; New-Item -ItemType Directory -Force $published | Out-Null; Copy-Item $got "$published\Dock.exe"
+Start-Process "$published\Dock.exe" -ArgumentList '--portable'
+Check 'it runs' ((Wait { Alive } 15000) -and (Docks)[0].ExecutablePath -like "$published*")
+Download
+Check 'opening the new one replaces it' (Wait { (Alive) -and (Docks)[0].ExecutablePath -eq $installed } 20000)
+Check 'and it stays for good' ((Get-ItemProperty $run).Dock -eq "`"$installed`"")
+Start-Sleep 3; Check 'with the taskbar still away' (Alive)
+
+'Uninstalling'
+$state = 0
+Run $installed '--uninstall'
+$dir = Split-Path $installed
+Check 'removes every trace' (Wait { -not (Test-Path $dir) -and -not (Test-Path "$env:APPDATA\Dock") -and -not (Test-Path "$env:LOCALAPPDATA\Dock") -and -not (Get-ItemProperty $run).Dock } 15000)
+if (Test-Path $dir) { Get-ChildItem $dir | % { "    left: $($_.Name)" } }
+Check 'and leaves the taskbar as it was' ((Tray) -and [U]::BarState() -eq $state)
+Remove-Item $downloads, $new -Recurse -Force -ErrorAction SilentlyContinue
+Finish

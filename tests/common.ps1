@@ -76,7 +76,7 @@ function Icon($n) { (Bar).L + 7 + 59 * $n + 29 }
 # The newest running app sits just left of the line, itself followed by four icons.
 function Newest { (Bar).R - 7 - 59 * 4 - 15 - 29 }
 function Line { (Bar).R - 7 - 59 * 4 - 7 }
-# Start-Process -Wait would also wait for the dock that --install starts.
+# Start-Process -Wait would also wait for any dock that this one starts.
 function Run($exe, $arg) { (Start-Process $exe -ArgumentList $arg -PassThru).WaitForExit(15000) | Out-Null }
 $Config = "$env:APPDATA\Dock\config.toml"
 function Pins { ([regex]::Matches((Get-Content $Config -Raw), '\[\[pin\]\]')).Count }
@@ -84,11 +84,40 @@ function Names { @(Select-String -Path $Config -Pattern '^name = "(.*)"' | % { $
 function Edit($from, $to) { (Get-Content $Config -Raw) -replace $from, $to | Set-Content $Config -NoNewline -Encoding ascii; Start-Sleep 2 }
 
 function Panel { $h = [U]::FindWindow('DockPanel', [NullString]::Value); if ([U]::IsWindowVisible($h)) { $r = New-Object RECT; [U]::GetWindowRect($h, [ref]$r) | Out-Null; $r } }
+function Report { Run $Exe '--report'; Get-Content "$env:APPDATA\Dock\report.txt" -Raw }
+$installed = "$env:LOCALAPPDATA\Programs\Dock\Dock.exe"
+# Always a list: a lone result has no count. And not Docker.
+function Docks { ,@(Get-CimInstance Win32_Process -Filter "Name = 'Dock.exe' or Name like 'Dock.old%'" | ? CommandLine -notmatch '--guard|--settings') }
+function Alive { -not (Tray) -and ((Bar).R - (Bar).L) -gt 200 -and (Docks).Count -eq 1 }
+# Has the settings window's browser take orders, `Attach` finds its page, and
+# `Js` runs JavaScript there and gives back what it returns.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+function Listen {
+  New-Item $policy -Force | Out-Null; Set-ItemProperty $policy 'Dock.exe' '--remote-debugging-port=9333 --remote-allow-origins=*'
+}
+$none = [Threading.CancellationToken]::None
+function Attach {
+  $script:page = $null; $script:id = 0; $script:ws = New-Object Net.WebSockets.ClientWebSocket
+  Wait { try { $script:page = (Invoke-RestMethod http://127.0.0.1:9333/json -TimeoutSec 2) | ? type -eq 'page' | select -First 1 } catch { }; $null -ne $script:page } 30000 | Out-Null
+  if (-not $script:page) { return $false }
+  if (-not $script:ws.ConnectAsync([Uri]$script:page.webSocketDebuggerUrl, $none).Wait(10000)) { throw 'no connection' }
+  Js 'window.press = (q, t) => { const e = [...document.querySelectorAll(q)].find((e) => !t || e.textContent.includes(t)); e.click(); return !!e; };' | Out-Null
+  $true
+}
+function Js($code) {
+  $script:id++
+  $m = @{ id = $script:id; method = 'Runtime.evaluate'; params = @{ expression = $code; awaitPromise = $true; returnByValue = $true } } | ConvertTo-Json -Depth 5 -Compress
+  $script:ws.SendAsync([ArraySegment[byte]][Text.Encoding]::UTF8.GetBytes($m), 'Text', $true, $none).Wait()
+  $buf = New-Object byte[] 65536
+  do { $text = ''; do { $got = $script:ws.ReceiveAsync([ArraySegment[byte]]$buf, $none); if (-not $got.Wait(10000)) { throw "no answer to: $code" }; $text += [Text.Encoding]::UTF8.GetString($buf, 0, $got.Result.Count) } until ($got.Result.EndOfMessage); $r = $text | ConvertFrom-Json } until ($r.id -eq $script:id)
+  if ($r.result.exceptionDetails) { Write-Host "    js: $($r.result.exceptionDetails.exception.description)" }
+  $r.result.result.value
+}
 function Finish { if ($script:failed) { "`n$script:failed checks failed"; exit 1 } else { "`nAll good" } }
 
 # A fresh runner sits on the first-login privacy page; the agent's console covers the rest.
 Get-Process WWAHost, UserOOBEBroker, SystemPropertiesPerformance, SystemPropertiesAdvanced, wsl -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-Process WindowsTerminal, conhost -ErrorAction SilentlyContinue | ? { $_.MainWindowHandle -ne 0 } | % { [U]::ShowWindow($_.MainWindowHandle, 6) | Out-Null }
+Get-Process WindowsTerminal, conhost, hosted-compute-agent -ErrorAction SilentlyContinue | ? { $_.MainWindowHandle -ne 0 } | % { [U]::ShowWindow($_.MainWindowHandle, 6) | Out-Null }
 $dialog = [U]::FindWindow('#32770', 'System Properties'); if ($dialog -ne 0) { [U]::PostMessage($dialog, 0x10, 0, 0) | Out-Null }
 Start-Sleep 1
 if ([U]::Class([U]::GetForegroundWindow()) -eq 'Windows.UI.Core.CoreWindow') { Key 0x1B; Start-Sleep 1 }

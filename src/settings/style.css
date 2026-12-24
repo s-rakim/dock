@@ -104,6 +104,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .push:active { filter: brightness(.92); }
 .push:disabled { opacity: .5; }
 .push[aria-pressed=true] { box-shadow: 0 0 0 2px var(--accent); }
+.push-primary { background: var(--accent); color: #fff; }
 .push-danger { background: #ff453a; color: #fff; }
 .text { width: 200px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--content); color: inherit; font: inherit; user-select: text; cursor: text; }
 

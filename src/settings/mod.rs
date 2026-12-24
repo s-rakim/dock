@@ -3,15 +3,17 @@
 //! nudge tells the dock to read it again.
 
 use crate::{
+    apps,
     art::{self, Art, Painted},
     config::{self, Config, Icon, Place},
     dock,
     ident::{self, Ident},
     net,
     pixels::Image,
+    release::{self, Release},
     render, setup, shell,
     tiles::{self, Choice, Look, Own, Sky, Style},
-    weather, wins,
+    update, weather, wins,
 };
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde_json::{json, Map, Value};
@@ -45,6 +47,8 @@ use windows::{
 /// Asks `open` for the weather page rather than an icon.
 pub const WEATHER_PAGE: &str = "page:weather";
 
+const GENERAL_PAGE: &str = "page:general";
+
 const CLASS: PCWSTR = w!("DockSettings");
 const PROJECT: &str = "https://github.com/s-rakim/dock";
 const MSG_NEWS: u32 = WM_APP + 1;
@@ -70,6 +74,11 @@ enum News {
     Icons(Vec<Entry>),
     Cities(Option<Vec<Place>>),
     Here(std::result::Result<Place, &'static str>),
+    Nothing,
+    /// `Err` if there was no asking.
+    Latest(std::result::Result<Option<Release>, ()>),
+    /// Whether the new version is in place.
+    Updated(bool),
 }
 
 struct Settings {
@@ -84,6 +93,8 @@ struct Settings {
     solid: bool,
     ready: bool,
     show: Option<String>,
+    latest: Option<Release>,
+    reopen: bool,
     tx: Sender<News>,
     rx: Receiver<News>,
 }
@@ -151,7 +162,8 @@ fn survey(cfg: &Config) -> Vec<Entry> {
     for pin in &cfg.pins {
         let id = shell::identify(pin);
         let key = id.key().map_or_else(|| pin.target.to_lowercase(), str::to_owned);
-        if let Some(image) = shell::icon(&pin.target).or_else(shell::generic_icon) {
+        let target = apps::mend(pin).map_or_else(|| pin.target.clone(), |p| p.target);
+        if let Some(image) = shell::icon(&target).or_else(shell::generic_icon) {
             list.push(Entry { key, name: pin.name.clone(), art: Art::App(image) });
         }
         known.push(id);
@@ -160,7 +172,7 @@ fn survey(cfg: &Config) -> Vec<Entry> {
     for win in wins::list() {
         let ids = known.iter().enumerate().map(|(i, id)| (id, i < pinned));
         let Some(key) = win.ident.key().map(str::to_owned) else { continue };
-        if ident::best_match(ids, &win.ident).is_some() || wins::class(wins::hwnd(win.hwnd)) == "DockSettings" {
+        if ident::best_match(ids, &win.ident, None).is_some() || wins::class(wins::hwnd(win.hwnd)) == "DockSettings" {
             continue;
         }
         known.push(win.ident.clone());
@@ -416,14 +428,23 @@ impl Settings {
             }
             "reset" => {
                 self.change(|c| {
-                    *c = Config { pins: std::mem::take(&mut c.pins), place: c.place.take(), ..Default::default() }
+                    *c = Config {
+                        pins: std::mem::take(&mut c.pins),
+                        // Or what was taken off the dock would be back.
+                        taskbar: std::mem::take(&mut c.taskbar),
+                        place: c.place.take(),
+                        open_at_login: c.open_at_login,
+                        ..Default::default()
+                    }
                 });
                 self.send_state();
                 self.send_images();
                 self.tidy_pictures();
             }
             "login" => {
-                let _ = if m["on"] == true { setup::install() } else { setup::forget_login() };
+                let on = m["on"] == true;
+                let _ = setup::set_login(on);
+                self.change(|c| c.open_at_login = on);
                 self.send_state();
             }
             "cities" => {
@@ -433,6 +454,19 @@ impl Settings {
                 });
             }
             "locate" => self.in_background(|| News::Here(locate())),
+            "update" if what == "check" => self.in_background(|| News::Latest(update::look(update::current()))),
+            "update" => {
+                if let Some(r) = self.latest.clone() {
+                    self.in_background(move || {
+                        News::Updated(update::fetch(&r).is_some_and(|new| setup::apply(&new).is_ok()))
+                    });
+                }
+            }
+            "open" if what == "report" => self.in_background(|| {
+                dock::ask_for_report();
+                shell::open("notepad.exe", &format!("\"{}\"", config::report().display()));
+                News::Nothing
+            }),
             "open" if what == "project" => shell::open(PROJECT, ""),
             "open" if what == "file" => shell::open("notepad.exe", &format!("\"{}\"", config::path().display())),
             "window" => self.window(&what, &text("edge")),
@@ -452,6 +486,18 @@ impl Settings {
                     self.change(|c| c.place = Some(place));
                     self.send_state();
                 }
+                News::Nothing => {}
+                News::Latest(found) => {
+                    let newer = found.as_ref().ok().and_then(|f| f.as_ref()).map(|r| release::show(r.version));
+                    self.send(json!({ "type": "update", "newer": newer, "failed": found.is_err() }));
+                    self.latest = found.ok().flatten();
+                }
+                News::Updated(true) => {
+                    // This window belongs to the old version: open the new one's.
+                    self.reopen = true;
+                    self.window("close", "");
+                }
+                News::Updated(false) => self.send(json!({ "type": "update", "failed": true })),
                 News::Here(Err(why)) => self.send(json!({ "type": "cities", "problem": why, "list": [] })),
             }
         }
@@ -775,6 +821,8 @@ pub fn run(show: Option<String>) -> std::result::Result<(), String> {
             solid,
             ready: false,
             show,
+            latest: None,
+            reopen: false,
             tx,
             rx,
         }));
@@ -795,6 +843,9 @@ pub fn run(show: Option<String>) -> std::result::Result<(), String> {
         }
         if let Some(s) = SETTINGS.take() {
             let _ = s.controller.Close();
+            if s.reopen {
+                open(Some(GENERAL_PAGE));
+            }
         }
     }
     Ok(())

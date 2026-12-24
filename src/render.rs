@@ -373,8 +373,7 @@ impl Renderer {
 
     pub fn set_art(&self, s: &mut Sprite, rest: &Painted, zoomed: &Painted) -> Result<()> {
         s.brushes = Some([self.upload(rest)?, self.upload(zoomed)?]);
-        s.zoomed = false;
-        s.visual.SetBrush(&s.brushes.as_ref().unwrap()[0])?;
+        s.visual.SetBrush(&s.brushes.as_ref().unwrap()[s.zoomed as usize])?;
         match &self.dot_brush {
             Some(b) => s.dot.SetBrush(b),
             None => Ok(()),

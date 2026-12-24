@@ -35,6 +35,22 @@ jobs:
         with:
           name: Dock-${{ matrix.arch }}
           path: target/release/Dock.exe
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        script: [desktop, apps, updates, overair, settings]
+    runs-on: ${{ matrix.arch == 'x64' && 'windows-latest' || 'windows-11-arm' }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Dock-${{ matrix.arch }}
+          path: built
       # These machines have no GPU, so Windows skips blur. One is made to do it
       # anyway, so that both looks get tested.
       - name: Force blur
@@ -44,26 +60,30 @@ jobs:
           Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\Dwm ForceEffectMode 2 -Type DWord
           Stop-Process -Name dwm -Force
           Start-Sleep 5
-      - name: Try it on this desktop
-        timeout-minutes: 6
+      # A prompt to install WSL opens there every now and then, right in the way.
+      # This has Windows start something that ends at once in its place.
+      - name: Keep WSL quiet
+        if: matrix.arch == 'arm64'
         shell: powershell
-        run: tests\desktop.ps1 -Exe target\release\Dock.exe -Out shots
-      - name: Try the settings
-        if: always()
-        timeout-minutes: 4
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\wsl.exe'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key Debugger C:\Windows\System32\systray.exe
+      - name: Try it
+        timeout-minutes: 8
         shell: powershell
-        run: tests\settings.ps1 -Exe target\release\Dock.exe -Out shots\settings
+        run: tests\${{ matrix.script }}.ps1 -Exe built\Dock.exe -Out shots
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shots-${{ matrix.arch }}
+          name: shots-${{ matrix.arch }}-${{ matrix.script }}
           path: shots
 
   # Publishes what was just built and tested, whenever the version in Cargo.toml
   # is one that hasn't been released yet.
   release:
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
-    needs: build
+    needs: [build, try]
     runs-on: ubuntu-latest
     permissions:
       contents: write

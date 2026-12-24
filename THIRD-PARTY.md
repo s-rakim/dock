@@ -2,7 +2,7 @@
 
 ## Muelle
 
-The icon tiles (`src/tiles.rs`), the look of the settings window (`src/settings/`) and the Finder picture (`assets/finder.png`) are from [Muelle](https://github.com/crafter-station/muelle).
+The icon tiles (`src/tiles.rs`), the idea for reading the taskbar's list of pins (`src/ident.rs`), the look of the settings window (`src/settings/`) and the Finder picture (`assets/finder.png`) are from [Muelle](https://github.com/crafter-station/muelle).
 
 ```
 MIT License

@@ -4,7 +4,7 @@ param([string]$Exe, [string]$Out = 'shots')
 . "$PSScriptRoot\common.ps1"
 
 'Starting'
-$dock = Start-Process $Exe -PassThru
+$dock = Start-Process $Exe -ArgumentList '--portable' -PassThru
 Check 'dock appears' (Wait { [U]::IsWindowVisible([U]::FindWindow('DockInput', [NullString]::Value)) -and ((Bar).R - (Bar).L) -gt 200 } 10000)
 if ($script:failed) {
   Shot 'no-dock'
@@ -27,10 +27,9 @@ Shot 'resting'
 
 'Running apps'
 Get-Process wsl -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
-$width = (Bar).R - (Bar).L
 Start-Process notepad
 Wait { [U]::Class([U]::GetForegroundWindow()) -eq 'Notepad' } 20000 | Out-Null
-Check 'a running app joins the dock' (Wait { ((Bar).R - (Bar).L) -ge $width + 58 } 10000)
+Check 'a running app joins the dock' (Wait { (Report) -match '(?m)^running .*Notepad' } 10000)
 Away; Start-Sleep 2
 Shot 'notepad-running'
 $win = [U]::GetForegroundWindow()
@@ -157,22 +156,11 @@ Start-Sleep 1
 Check 'with its original settings' ([U]::BarState() -eq $state)
 Check 'and its original space' (Wait { (Work).B -eq $work.B } 5000)
 Shot 'after-crash'
-$dock = Start-Process $Exe -PassThru; Start-Sleep 3
+$dock = Start-Process $Exe -ArgumentList '--portable' -PassThru; Start-Sleep 3
 Check 'it starts again' (-not (Tray))
 Run $Exe '--quit'
 Check 'quitting brings the taskbar back' ((Wait { (Tray) } 3000) -and [U]::BarState() -eq $state)
 Check 'nothing is left running' (Wait { -not (Get-Process Dock -ErrorAction SilentlyContinue) } 3000)
 Get-CimInstance Win32_Process -Filter "Name = 'Dock.exe'" | % { "    still here: $($_.CommandLine)" }
-
-'Installing'
-Run $Exe '--install'; Start-Sleep 3
-$home2 = "$env:LOCALAPPDATA\Programs\Dock"
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-Check 'installed copy is running' ((Get-Process Dock).Path -contains "$home2\Dock.exe")
-Check 'and opens at login' ((Get-ItemProperty $run).Dock -eq "`"$home2\Dock.exe`"")
-Run "$home2\Dock.exe" '--uninstall'
-Check 'uninstalling removes every trace' (Wait { -not (Test-Path $home2) -and -not (Test-Path "$env:APPDATA\Dock") -and -not (Test-Path "$env:LOCALAPPDATA\Dock") -and -not (Get-ItemProperty $run).Dock } 8000)
-Check 'and leaves the taskbar as it was' ((Tray) -and [U]::BarState() -eq $state)
-Shot 'after'
 
 Finish

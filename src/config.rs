@@ -1,6 +1,6 @@
 use crate::tiles::{Choice, Look, Style, SCALE};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::PathBuf};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
 
 /// The dock's own icons, as settings for them are filed.
 pub const LAUNCHPAD: &str = "launchpad";
@@ -41,6 +41,9 @@ pub struct Config {
     pub previews: Previews,
     /// Clicking the app you are already in minimises it, as the taskbar does.
     pub click_minimizes: bool,
+    pub open_at_login: bool,
+    /// Fetch new versions and put them in place while nobody is looking.
+    pub auto_update: bool,
     /// Hop while an app is starting or wants attention.
     pub bounce: bool,
     /// The dots under running apps.
@@ -58,6 +61,11 @@ pub struct Config {
     pub tiles: Option<bool>,
     #[serde(skip_serializing)]
     pub autohide: Option<bool>,
+
+    /// What the taskbar had pinned when last looked at, so that only what is new
+    /// there is added here, and what was taken off the dock stays off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taskbar: Vec<String>,
 
     /// Where the weather is for. Nothing is looked up until there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +198,8 @@ impl Default for Config {
             hiding: Hiding::Never,
             previews: Previews::Always,
             click_minimizes: true,
+            open_at_login: true,
+            auto_update: true,
             bounce: true,
             running_dots: true,
             launchpad: true,
@@ -200,6 +210,7 @@ impl Default for Config {
             degrees: Degrees::Auto,
             tiles: None,
             autohide: None,
+            taskbar: vec![],
             place: None,
             pins: vec![],
             icons: BTreeMap::new(),
@@ -227,6 +238,12 @@ impl Config {
         if self.place.as_ref().is_some_and(|p| !(p.latitude.abs() <= 90.0 && p.longitude.abs() <= 180.0)) {
             self.place = None;
         }
+        // Up to 1.1.0 an app that was stuck, or slow to start, could end up here as
+        // the part of Windows that was standing in for it.
+        self.pins.retain(|p| {
+            let file = p.target.rsplit('\\').next().unwrap_or_default().to_lowercase();
+            !matches!(file.as_str(), "dwm.exe" | "applicationframehost.exe")
+        });
         self.icons.retain(|_, i| *i != Icon::default());
         self
     }
@@ -244,7 +261,9 @@ impl Config {
         // one. The dock and its settings both write, hence the process id.
         let tmp = path().with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&tmp, text)?;
-        fs::rename(tmp, path())
+        replace(&tmp, &path()).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 
     pub fn look(&self, accent: [u8; 3]) -> Look {
@@ -295,6 +314,36 @@ pub fn cache() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Dock")
 }
 
+/// Our copies of the shortcuts behind the pins.
+pub fn pins() -> PathBuf {
+    dir().join("Pins")
+}
+
+pub fn report() -> PathBuf {
+    dir().join("report.txt")
+}
+
+/// Moves a file over another. Windows refuses while something else has that one
+/// open, as virus scanners and backups do for a moment, so this asks again.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let mut left = 40;
+    loop {
+        match fs::rename(from, to) {
+            // 32: a sharing violation.
+            Err(e) if left > 0 && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// A new version that has been fetched and checked, waiting for a quiet moment.
+pub fn update() -> PathBuf {
+    cache().join("Update").join("Dock.exe")
+}
+
 /// Pictures chosen for icons.
 pub fn pictures() -> PathBuf {
     dir().join("Icons")
@@ -328,6 +377,13 @@ mod tests {
         let text = toml::to_string(&c).unwrap();
         assert!(!text.contains("tiles") && !text.contains("autohide"));
         assert_eq!(Config::parse("tiles = true").unwrap().icon_style, IconStyle::Light);
+    }
+
+    #[test]
+    fn drops_pins_that_were_never_apps() {
+        let text = "[[pin]]\nname = 'a'\ntarget = 'C:\\Windows\\System32\\DWM.exe'\n[[pin]]\nname = 'b'\ntarget = 'C:\\b.exe'";
+        let pins = Config::parse(text).unwrap().pins;
+        assert_eq!(pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

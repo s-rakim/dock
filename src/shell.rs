@@ -1,12 +1,22 @@
 //! Starting things, pressing Windows' own shortcuts, icons and the Recycle Bin.
 
 use crate::{
+    apps,
+    note,
     config::{self, Pin},
-    ident::{self, Ident},
+    ident::{self, Ident, Mention},
     pixels::Image,
     wins::{self, text, wide, Win},
 };
-use std::{ffi::c_void, fs, mem::size_of, path::Path, thread};
+use std::{
+    ffi::c_void,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    mem::size_of,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 use windows::{
     core::{w, Interface, HSTRING, PCWSTR},
     Win32::{
@@ -17,7 +27,7 @@ use windows::{
         System::{Com::*, Registry::*},
         UI::{
             Input::KeyboardAndMouse::*,
-            Shell::{Common::ITEMIDLIST, PropertiesSystem::IPropertyStore, *},
+            Shell::{PropertiesSystem::IPropertyStore, *},
             WindowsAndMessaging::*,
         },
     },
@@ -37,20 +47,66 @@ pub fn background(f: impl FnOnce() + Send + 'static) {
 
 pub fn open(target: &str, args: &str) {
     let (target, args) = (target.to_owned(), args.to_owned());
-    background(move || unsafe {
-        let folder = Path::new(&target).parent().filter(|p| p.is_dir()).map(|p| HSTRING::from(p.as_os_str()));
-        let (file, params) = (wide(&target), wide(&args));
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
-            lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: PCWSTR(params.as_ptr()),
-            lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        let _ = ShellExecuteExW(&mut info);
+    background(move || {
+        let _ = run(&target, &args, false);
     });
+}
+
+/// Starts what is pinned. If it isn't there any more, looks for where it went
+/// and tells `moved` before bothering anyone with an error.
+pub fn start(pin: &Pin, extra: &str, moved: impl FnOnce(Pin) + Send + 'static) {
+    let (pin, extra) = (pin.clone(), extra.to_owned());
+    background(move || {
+        let args = |p: &Pin| format!("{} {extra}", p.args).trim().to_owned();
+        let mended = apps::mend(&pin);
+        let now = mended.clone().unwrap_or_else(|| pin.clone());
+        if let Some(p) = mended {
+            moved(p);
+        }
+        if run(&now.target, &args(&now), true).is_ok() {
+            return;
+        }
+        // Started by path, a Store app says "not found" or "no access". The
+        // Start menu's entry works for those, and for most else.
+        let program = link_target(Path::new(&now.target)).map_or(now.target.clone(), |l| l.0);
+        match apps::by_program(&program) {
+            Some((target, _)) if target != now.target => {
+                let _ = run(&target, &extra, false);
+            }
+            // Let Windows explain what is wrong.
+            _ => {
+                let _ = run(&now.target, &args(&now), false);
+            }
+        }
+    });
+}
+
+fn run(target: &str, args: &str, quietly: bool) -> windows::core::Result<()> {
+    // A shortcut knows the folder to start in. A program expects its own.
+    let own_folder = target.to_lowercase().ends_with(".exe").then(|| Path::new(target).parent()).flatten();
+    let folder = own_folder.filter(|p| p.is_dir()).map(|p| HSTRING::from(p.as_os_str()));
+    let (file, params) = (wide(target), wide(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | if quietly { SEE_MASK_FLAG_NO_UI } else { 0 },
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {
+            note!("opened {target} {args}");
+            Ok(())
+        }
+        // Said no when Windows asked for permission. That is an answer, not a fault.
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(()),
+        Err(e) => {
+            note!("could not open {target} {args}: {e}");
+            Err(e)
+        }
+    }
 }
 
 pub fn show_in_explorer(path: &str) {
@@ -74,6 +130,15 @@ pub fn press(keys: &[VIRTUAL_KEY]) {
     unsafe { SendInput(&seq, size_of::<INPUT>() as i32) };
 }
 
+/// Takes over a string the shell allocated. `None` if there is nothing in it.
+pub fn take_text(p: windows::core::PWSTR) -> Option<String> {
+    unsafe {
+        let s = p.to_string().unwrap_or_default().trim().to_owned();
+        CoTaskMemFree(Some(p.0 as _));
+        (!s.is_empty()).then_some(s)
+    }
+}
+
 fn item(path: &str) -> Option<IShellItem2> {
     unsafe { SHCreateItemFromParsingName(&wide(path), None).ok() }
 }
@@ -82,24 +147,15 @@ fn item(path: &str) -> Option<IShellItem2> {
 pub fn display_name(path: &str) -> Option<String> {
     let it = item(path)?;
     unsafe {
-        let take = |p: windows::core::PWSTR| {
-            let s = p.to_string().unwrap_or_default().trim().to_owned();
-            CoTaskMemFree(Some(p.0 as _));
-            (!s.is_empty()).then_some(s)
-        };
         if path.to_lowercase().ends_with(".exe") {
-            if let Some(s) = it.GetString(&PKEY_FileDescription).ok().and_then(take) {
+            if let Some(s) = it.GetString(&PKEY_FileDescription).ok().and_then(take_text) {
                 return Some(s);
             }
         }
-        let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().and_then(take)?;
+        let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().and_then(take_text)?;
         let cut = [".lnk", ".exe", ".url"].iter().find_map(|e| name.to_lowercase().ends_with(e).then_some(e.len()));
         Some(name[..name.len() - cut.unwrap_or(0)].to_owned())
     }
-}
-
-pub fn exists(path: &str) -> bool {
-    item(path).is_some()
 }
 
 pub fn icon(path: &str) -> Option<Image> {
@@ -290,23 +346,16 @@ pub fn identify(pin: &Pin) -> Ident {
     if !pin.target.to_lowercase().ends_with(".lnk") {
         return Ident::new(None, Some(pin.target.clone()));
     }
-    unsafe {
-        let read = || -> windows::core::Result<Ident> {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.cast::<IPersistFile>()?.Load(&wide(&pin.target), STGM_READ)?;
-            let mut buf = [0u16; 1024];
-            let _ = link.GetPath(&mut buf, std::ptr::null_mut(), 0);
-            let mut exe = from_wide(&buf);
-            let mut args = [0u16; 1024];
-            let _ = link.GetArguments(&mut args);
-            if let Some(name) = ident::squirrel_target(&from_wide(&args)) {
-                exe = newest_squirrel(&exe, name).unwrap_or(exe);
-            }
-            let id = link.cast::<IPropertyStore>()?.GetValue(&PKEY_AppUserModel_ID).ok().as_ref().and_then(text);
-            Ok(Ident::new(id, Some(exe)))
-        };
-        read().unwrap_or_default()
+    let Ok((mut exe, args, id)) = read_link(Path::new(&pin.target)) else { return Ident::default() };
+    // Explorer is also used to open folders and Store apps. Those aren't it.
+    if ident::file_name(&exe).eq_ignore_ascii_case("explorer.exe") && !args.is_empty() {
+        let app = args.to_lowercase().find(&APPS.to_lowercase()).map(|i| args[i + APPS.len()..].trim_matches('"'));
+        return Ident::new(app.map(str::to_owned), None);
     }
+    if let Some(name) = ident::squirrel_target(&args) {
+        exe = newest_squirrel(&exe, name).unwrap_or(exe);
+    }
+    Ident::new(id, Some(exe))
 }
 
 /// `…\Discord\Update.exe` + `Discord.exe` → `…\Discord\app-1.0.9\Discord.exe`
@@ -328,18 +377,30 @@ pub fn from_wide(buf: &[u16]) -> String {
 
 /// What to call a running app, how to start it again, and its icon.
 pub fn describe(win: &Win) -> (Option<Pin>, Option<Image>) {
-    let app = win.aumid.as_ref().map(|a| format!("{APPS}{a}")).filter(|p| exists(p));
-    let launch = match wins::relaunch(win.hwnd) {
-        Some((cmd, name)) if app.is_none() => {
-            let (target, args) = split_command(&cmd);
-            Some(Pin { name: name.unwrap_or_else(|| win.title.clone()), target, args })
-        }
-        _ => app.or(win.exe.clone()).map(|target| Pin {
-            name: display_name(&target).unwrap_or_else(|| win.title.clone()),
-            target,
-            args: String::new(),
-        }),
+    let pin = |name: Option<String>, target: String, args: String| {
+        let name = name.or_else(|| display_name(&target)).unwrap_or_else(|| win.title.clone());
+        Pin { name, target, args }
     };
+    // Best is the app's own entry in the Start menu: it has the right name and
+    // icon, and goes on working when the app updates itself. A Store app is
+    // taken at its word, as that list may not be complete yet.
+    let listed = || {
+        let id = win.aumid.as_ref()?;
+        let target = apps::by_id(id).or_else(|| ident::is_store_id(id).then(|| format!("{APPS}{id}")))?;
+        Some(pin(None, target, String::new()))
+    };
+    let told = || {
+        let (cmd, name) = wins::relaunch(win.hwnd)?;
+        let (target, args) = ident::split_command(&apps::expand(&cmd), apps::is_file)?;
+        Some(pin(name.filter(|n| !n.is_empty()), target, args))
+    };
+    let program = || {
+        let exe = win.exe.clone()?;
+        let entry = (!win.ident.is_runtime()).then(|| apps::by_program(&exe)).flatten();
+        Some(entry.map_or_else(|| pin(None, exe, String::new()), |(target, name)| pin(Some(name), target, String::new())))
+    };
+    let launch = listed().or_else(told).or_else(program);
+
     let own = win.ident.is_runtime() || launch.as_ref().is_some_and(|l| !l.args.is_empty());
     let from_target = || launch.as_ref().and_then(|l| icon(&l.target));
     let from_window = || window_icon(win.hwnd);
@@ -347,54 +408,157 @@ pub fn describe(win: &Win) -> (Option<Pin>, Option<Image>) {
     (launch, image.or_else(generic_icon))
 }
 
-/// `"C:\a b\app.exe" --flag` → program and arguments.
-fn split_command(cmd: &str) -> (String, String) {
-    let cmd = cmd.trim();
-    let (exe, args) = match cmd.strip_prefix('"') {
-        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
-        None => cmd.split_once(' ').unwrap_or((cmd, "")),
-    };
-    (exe.into(), args.trim().into())
-}
-
-/// Everything pinned to the taskbar, left to right.
-pub fn taskbar_pins() -> Vec<Pin> {
-    let mut pins: Vec<Pin> = favorites().iter().filter_map(|blob| pin_from_id_list(blob)).collect();
-    // Anything the registry didn't yield still has its shortcut on disk.
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let folder = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-        for e in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
-                if let Some(pin) = adopt(&p.to_string_lossy()) {
-                    if !pins.iter().any(|q| q.target == pin.target) {
-                        pins.push(pin);
-                    }
-                }
+/// A pin's icon, from last time if there is one, then as it is now. Right after
+/// signing in Windows doesn't know its own apps yet, so this doesn't give up at
+/// the first try. `show` is only called when there is something new to show.
+pub fn watch_icon(pin: &Pin, mut show: impl FnMut(Image)) {
+    let kept = config::cache().join("Icons").join(format!("{:016x}", {
+        let mut h = DefaultHasher::new();
+        pin.target.to_lowercase().hash(&mut h);
+        h.finish()
+    }));
+    let mut shown = fs::read(&kept).ok().and_then(|d| {
+        let side = |at: usize| Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?));
+        let (width, height, data) = (side(0)?, side(4)?, d.get(8..)?.to_vec());
+        (data.len() as u64 == width as u64 * height as u64 * 4).then_some(Image { width, height, data })
+    });
+    if let Some(i) = &shown {
+        show(i.clone());
+    }
+    for wait in [0, 1, 2, 4, 8, 15, 30] {
+        thread::sleep(Duration::from_secs(wait));
+        if let Some(now) = icon(&pin.target) {
+            if shown.as_ref() != Some(&now) {
+                let head = [now.width.to_le_bytes(), now.height.to_le_bytes()].concat();
+                let _ = fs::create_dir_all(kept.parent().unwrap_or(&kept));
+                let _ = fs::write(&kept, [head, now.data.clone()].concat());
+                show(now);
+            }
+            return;
+        }
+        if shown.is_none() {
+            shown = generic_icon();
+            if let Some(i) = &shown {
+                show(i.clone());
             }
         }
     }
-    pins
+    note!("no icon for {} at {}", pin.name, pin.target);
+}
+
+/// What the taskbar has pinned that isn't in `seen`: the pins, and what to
+/// remember them by. Only what could be read counts as seen.
+pub fn taskbar_pins(seen: &[String]) -> Vec<(String, Pin)> {
+    let links = apps::taskbar_links();
+    let names: Vec<String> =
+        links.iter().map(|l| l.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    let mut order = ident::mentions(&favorites(), &names);
+    // Those the list doesn't mention still go on, at the end. Leftovers in the
+    // folder for made-up shortcuts don't: Windows never cleans it out.
+    let (made_up, unlisted) = ("implicitappshortcuts", 0..links.len());
+    let rest = unlisted.filter(|&i| !links[i].to_string_lossy().to_lowercase().contains(made_up)).map(Mention::Link);
+    for m in rest {
+        if !order.contains(&m) {
+            order.push(m);
+        }
+    }
+    let known = |key: &str| seen.iter().any(|s| s.eq_ignore_ascii_case(key));
+    let read = |m: Mention| match m {
+        Mention::Link(i) => {
+            let key = names[i].to_lowercase();
+            (!known(&key)).then(|| Some((key, adopt(&links[i].to_string_lossy())?))).flatten()
+        }
+        Mention::App(id) => (!known(&id)).then(|| {
+            let target = format!("{APPS}{id}");
+            Some((id, Pin { name: display_name(&target)?, target, args: String::new() }))
+        })?,
+    };
+    order.into_iter().filter_map(read).collect()
+}
+
+/// The same, without those that are on the dock already in some other form.
+pub fn new_taskbar_pins(seen: &[String], have: &[Pin]) -> (Vec<Pin>, Vec<String>) {
+    let mut ids: Vec<(String, Ident)> = have.iter().map(|p| (p.target.to_lowercase(), identify(p))).collect();
+    let (mut pins, mut keys) = (vec![], vec![]);
+    for (key, pin) in taskbar_pins(seen) {
+        keys.push(key);
+        let (target, id) = (pin.target.to_lowercase(), identify(&pin));
+        // Up to 1.1.0 pins weren't remembered, so go by what they lead to.
+        let same = |(t, i): &(String, Ident)| *t == target || (id.aumid.is_some() && i.aumid == id.aumid);
+        if !ids.iter().any(same) {
+            ids.push((target, id));
+            pins.push(pin);
+        }
+    }
+    (pins, keys)
+}
+
+/// For the report.
+pub fn taskbar_report() -> String {
+    let links: Vec<String> = apps::taskbar_links().iter().map(|l| l.to_string_lossy().into_owned()).collect();
+    let list = favorites();
+    format!("shortcuts: {}\r\nlist, {} bytes: {:?}", links.join(" | "), list.len(), ident::mentions(&list, &[]))
+}
+
+/// Sends `msg` whenever something is pinned to the taskbar or taken off it.
+pub fn watch_taskbar_pins(host: HWND, msg: u32) {
+    let host = host.0 as isize;
+    thread::spawn(move || unsafe {
+        let mut key = HKEY::default();
+        let path = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_NOTIFY, &mut key).is_err() {
+            return;
+        }
+        while RegNotifyChangeKeyValue(key, false, REG_NOTIFY_CHANGE_LAST_SET, None, false).is_ok() {
+            let _ = PostMessageW(Some(wins::hwnd(host)), msg, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 /// Explorer deletes its shortcut when an app is unpinned, so keep our own copy.
 pub fn adopt(path: &str) -> Option<Pin> {
-    let name = display_name(path)?;
-    if !path.to_lowercase().ends_with(".lnk") {
-        return Some(Pin { name, target: path.into(), args: String::new() });
+    let file = Path::new(path);
+    let name = display_name(path).or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()))?;
+    let pin = |target: String| Some(Pin { name: name.clone(), target, args: String::new() });
+    if !path.to_lowercase().ends_with(".lnk") || file.starts_with(config::pins()) {
+        return pin(path.into());
     }
-    let folder = config::dir().join("Pins");
-    let copy = folder.join(Path::new(path).file_name()?);
-    if Path::new(path) != copy {
-        fs::create_dir_all(&folder).ok()?;
-        fs::copy(path, &copy).ok()?;
-    }
-    Some(Pin { name, target: copy.to_string_lossy().into_owned(), args: String::new() })
+    let stem = file.file_stem()?.to_string_lossy().into_owned();
+    // Two shortcuts can share a name and still lead to different things.
+    // The same one, perhaps from before an update, is to be replaced.
+    let leads = |p: &Path| link_target(p).map(|(exe, args)| (ident::steady(&exe), args));
+    let free = |p: &PathBuf| !p.exists() || leads(p) == leads(file);
+    let copy = (1..100)
+        .map(|n| config::pins().join(if n == 1 { format!("{stem}.lnk") } else { format!("{stem} ({n}).lnk") }))
+        .find(free)?;
+    let copied = fs::create_dir_all(config::pins()).and_then(|_| fs::copy(file, &copy));
+    pin(if copied.is_ok() { copy.to_string_lossy().into_owned() } else { path.into() })
 }
 
-/// The taskbar's order lives in one registry value: for each pin a zero byte, a
-/// length and a shell item ID list, and 0xFF at the end.
-fn favorites() -> Vec<Vec<u8>> {
+/// The program a shortcut opens, and with what. The program is empty for those
+/// that lead to a Store app or a place in the shell. `None` if it can't be read.
+pub fn link_target(link: &Path) -> Option<(String, String)> {
+    if !link.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+        return None;
+    }
+    let (exe, args, _) = read_link(link).ok()?;
+    Some((exe, args))
+}
+
+fn read_link(path: &Path) -> windows::core::Result<(String, String, Option<String>)> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
+        let (mut exe, mut args) = ([0u16; 1024], [0u16; 1024]);
+        let _ = link.GetPath(&mut exe, std::ptr::null_mut(), 0);
+        let _ = link.GetArguments(&mut args);
+        let id = link.cast::<IPropertyStore>()?.GetValue(&PKEY_AppUserModel_ID).ok().as_ref().and_then(text);
+        Ok((from_wide(&exe), from_wide(&args), id))
+    }
+}
+
+/// The value the taskbar keeps its list of pins in.
+fn favorites() -> Vec<u8> {
     let mut size = 0u32;
     let mut data = vec![];
     unsafe {
@@ -403,7 +567,7 @@ fn favorites() -> Vec<Vec<u8>> {
             RegGetValueW(HKEY_CURRENT_USER, key, w!("Favorites"), RRF_RT_REG_BINARY, None, ptr, Some(size))
         };
         if get(None, &mut size).is_err() {
-            return vec![];
+            return data;
         }
         data.resize(size as usize, 0u8);
         if get(Some(data.as_mut_ptr() as _), &mut size).is_err() {
@@ -411,25 +575,7 @@ fn favorites() -> Vec<Vec<u8>> {
         }
         data.truncate(size as usize);
     }
-    ident::split_favorites(&data)
-}
-
-fn pin_from_id_list(list: &[u8]) -> Option<Pin> {
-    unsafe {
-        let it: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
-        let take = |p: windows::core::PWSTR| {
-            let s = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as _));
-            s
-        };
-        let path = it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).map(take).ok()?;
-        if path.to_lowercase().ends_with(".lnk") {
-            return adopt(&path);
-        }
-        let id = it.GetString(&PKEY_AppUserModel_ID).map(take).ok()?;
-        let target = format!("{APPS}{id}");
-        Some(Pin { name: display_name(&target)?, target, args: String::new() })
-    }
+    data
 }
 
 /// For a taskbar with nothing on it.
