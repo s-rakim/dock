@@ -20,6 +20,11 @@ $downloads = "$env:TEMP\Downloads test"; New-Item -ItemType Directory -Force $do
 Copy-Item $Exe "$downloads\Dock.exe"; $down = "$downloads\Dock.exe"
 Set-Content $down -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
 
+# What Explorer will start with, and how much of the taskbar can be seen.
+function Written { (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3').Settings[8] -band 1 }
+function OnScreen { $h1 = [U]::FindWindow('Shell_TrayWnd', [NullString]::Value); $r = New-Object RECT; if ([U]::IsWindowVisible($h1)) { [U]::GetWindowRect($h1, [ref]$r) | Out-Null; [math]::Max(0, $H - $r.T) } else { 0 } }
+$written = Written
+
 'Opening the download'
 Download
 Check 'the dock comes up' (Wait { Alive } 15000)
@@ -36,8 +41,19 @@ Check 'and leaves the dock alone' ((Docks)[0].ProcessId -eq $first)
 [U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null
 
 'A restart'
-# Everything goes at once, then Windows starts what is on its list, possibly
-# before there is a taskbar.
+# Windows says goodbye, and the dock doesn't bring the taskbar back for that.
+[U]::PostMessage([U]::FindWindow('DockHost', [NullString]::Value), 0x16, 1, 0) | Out-Null
+Check 'the dock goes when the computer does' (Wait { (Docks).Count -eq 0 } 8000); Start-Sleep 2
+Check 'and leaves the taskbar hidden automatically' ([U]::BarState() -eq 1 -and (Written) -eq 1 -and (Test-Path "$env:APPDATA\Dock\taskbar.state"))
+# Signing in: Explorer comes first, with a taskbar of its own.
+Stop-Process -Name explorer -Force; $t = [Diagnostics.Stopwatch]::StartNew()
+Wait { Tray } 15000 | Out-Null; $came = $t.ElapsedMilliseconds; $last = $came; $most = 0
+while ($t.ElapsedMilliseconds -lt $came + 7000) { $n = OnScreen; if ($n -gt 4) { $last = $t.ElapsedMilliseconds }; $most = [math]::Max($most, $n); Start-Sleep -m 25 }
+"    up to $most pixels of the taskbar for $($last - $came) ms, then $(OnScreen)"
+Check 'the taskbar gets out of the way by itself' ($last - $came -lt 4000 -and (OnScreen) -le 4); Shot 'signed-in'
+Start-Process ((Get-ItemProperty $run).Dock.Trim('"')); Check 'then the dock comes up' (Wait { Alive } 20000)
+# The power goes instead: everything stops at once, then Windows starts what is
+# on its list, possibly before there is a taskbar.
 Get-Process Dock | Stop-Process -Force; Stop-Process -Name explorer -Force; Start-Sleep -m 300
 $line = (Get-ItemProperty $run).Dock.Trim('"')
 Start-Process $line
@@ -110,6 +126,6 @@ Run $installed '--uninstall'
 $dir = Split-Path $installed
 Check 'removes every trace' (Wait { -not (Test-Path $dir) -and -not (Test-Path "$env:APPDATA\Dock") -and -not (Test-Path "$env:LOCALAPPDATA\Dock") -and -not (Get-ItemProperty $run).Dock } 15000)
 if (Test-Path $dir) { Get-ChildItem $dir | % { "    left: $($_.Name)" } }
-Check 'and leaves the taskbar as it was' ((Tray) -and [U]::BarState() -eq $state)
+Check 'and leaves the taskbar as it was' ((Tray) -and [U]::BarState() -eq $state -and (Written) -eq $written)
 Remove-Item $downloads, $new -Recurse -Force -ErrorAction SilentlyContinue
 Finish

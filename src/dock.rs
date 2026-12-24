@@ -2358,6 +2358,11 @@ impl Dock {
         let _ = std::fs::write(config::report(), out.join("\r\n"));
     }
 
+    /// Whether the dock will be back after the next start of the computer.
+    fn stays(&self) -> bool {
+        self.cfg.open_at_login && setup::opens_at_login()
+    }
+
     fn shutdown(&mut self) {
         self.reserve.clear();
         self.bar_reserve.clear();
@@ -2743,6 +2748,11 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if wp.0 != 0 => {
+            // If Windows starts the dock again, there is no need for the taskbar
+            // to come back in between.
+            if with(|d| d.stays()) == Some(true) {
+                taskbar::leave_hidden();
+            }
             with(Dock::shutdown);
         }
         MSG_HAND_OVER => {

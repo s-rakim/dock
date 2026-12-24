@@ -7,6 +7,7 @@ If you have 1.2.0, it updates itself. Otherwise **download `Dock.exe`** and open
 - **Island** in the middle of it: what is playing, with cover and buttons, and changes of volume and power
 - **Liquid glass**: the dock and its previews are clear, and bend what is behind them at the edges. Light follows the pointer
 - **Background: None** in the settings, under Dock, leaves only the icons
+- **The taskbar stays away** after a restart, instead of showing up until the dock has started
 - All of it can be switched off in the settings, under Dock and Menu Bar
 
 Liquid glass needs Windows 11 with transparency effects on. Without, or in battery saver, the dock looks as before.

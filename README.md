@@ -69,7 +69,7 @@ It is all kept in `%APPDATA%\Dock\config.toml`, which you can edit by hand too.
 
 ## If something goes wrong
 
-A second, idle copy of the program waits in the background. If the dock crashes, it restores the taskbar and starts the dock again, up to three times in a row. If you end the dock from Task Manager, you just get the taskbar back. If you ever do end up without one, run `Dock.exe --restore`, or restart Windows Explorer from Task Manager.
+A second, idle copy of the program waits in the background. If the dock crashes, it restores the taskbar and starts the dock again, up to three times in a row. If you end the dock from Task Manager, you just get the taskbar back. Only when the computer shuts down does it stay hidden, so that you don't see it on the way to the dock the next time. If you ever do end up without one, run `Dock.exe --restore`, or restart Windows Explorer from Task Manager.
 
 If an icon is wrong or won't open, **Show Report** in the settings, under General, writes down what the dock knows about every app and what happened lately. Nothing is sent anywhere. It does list window titles, so read it before you share it.
 

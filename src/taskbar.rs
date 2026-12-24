@@ -4,13 +4,13 @@
 //! windows are hidden. Explorer remembers the auto-hide setting across reboots,
 //! so the original value goes to disk first and only leaves once it is restored.
 
-use crate::config;
+use crate::{config, setup};
 use std::{fs, mem::size_of, os::windows::process::CommandExt, path::PathBuf, process::Command, sync::Mutex, thread, time::{Duration, Instant}};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        System::Threading::*,
+        System::{Registry::*, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
 };
@@ -52,6 +52,26 @@ fn set_state(state: u32) {
     unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) };
 }
 
+/// Explorer writes the setting down only when it ends in good order. After a
+/// power cut, or if it was ended some other way, it would start with the old one.
+fn write_down(state: u32) {
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3");
+    let (mut data, mut size) = ([0u8; 256], 256u32);
+    unsafe {
+        let into = Some(data.as_mut_ptr() as _);
+        let got = RegGetValueW(HKEY_CURRENT_USER, key, w!("Settings"), RRF_RT_REG_BINARY, None, into, Some(&mut size));
+        // The size of it, a version, and then the flags. Bit 0 is what this is about.
+        if got.is_err() || size < 12 || size != u32::from_le_bytes([data[0], data[1], data[2], data[3]]) {
+            return;
+        }
+        let new = data[8] & !1 | (state & ABS_AUTOHIDE) as u8;
+        if new != data[8] {
+            data[8] = new;
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("Settings"), REG_BINARY.0, Some(data.as_ptr() as _), size);
+        }
+    }
+}
+
 pub fn hide() {
     let file = state_file();
     // A file left behind means the last run never got to restore. Its value is
@@ -68,6 +88,9 @@ pub fn hide() {
         }
     }
     set_state(ABS_AUTOHIDE);
+    if setup::opens_at_login() {
+        write_down(ABS_AUTOHIDE);
+    }
     conceal();
     // From here on the dock itself notices when Explorer brings it back.
     let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,13 +145,29 @@ pub fn reveal() {
 pub fn restore() {
     let_go();
     let Ok(text) = fs::read_to_string(state_file()) else { return };
-    set_state(text.trim().parse().unwrap_or(0));
+    let state = text.trim().parse().unwrap_or(0);
+    set_state(state);
+    write_down(state);
     reveal();
     let _ = fs::remove_file(state_file());
 }
 
 /// The dock left on purpose and another is about to take its place.
 pub const HANDED_OVER: i32 = 7;
+/// The computer is going off, and the dock will be back when it is on again.
+const BACK_SOON: u32 = 8;
+
+/// Ends this process and leaves the taskbar as it is, hidden automatically.
+/// Windows remembers that, so signing in doesn't start with the taskbar. How it
+/// was before stays on file, for when somebody quits the dock for good.
+pub fn leave_hidden() -> ! {
+    write_down(ABS_AUTOHIDE);
+    unsafe {
+        // Not the usual way out: at this point graphics drivers may be gone.
+        let _ = TerminateProcess(GetCurrentProcess(), BACK_SOON);
+    }
+    std::process::exit(BACK_SOON as i32)
+}
 
 /// A second copy of the program that outlives this one, however it ends.
 /// `crashes`: how often it has just been brought back.
@@ -157,6 +196,9 @@ pub fn guard(pid: u32, crashes: u32) {
             let _ = GetExitCodeProcess(p, &mut code);
             let _ = CloseHandle(p);
         }
+    }
+    if code == BACK_SOON {
+        return;
     }
     if code == HANDED_OVER as u32 {
         for _ in 0..100 {

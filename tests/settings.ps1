@@ -51,7 +51,10 @@ Check 'the weather opens a forecast' (Wait { $null -ne (Panel) } 2000)
 Start-Sleep -m 400; Shot 'forecast'; Away
 Js 'press("nav button", "General")' | Out-Null; Start-Sleep -m 500
 Js 'press(".push", "Check for Updates")' | Out-Null
-Check 'updates can be looked for' (Wait { (Js 'document.querySelector(".content-body").textContent') -match 'This is the latest|A new version is out' } 15000)
+$answer = 'This is the latest|A new version is out'
+# GitHub answers so many strangers an hour, and these machines share an address.
+try { Invoke-WebRequest https://api.github.com/repos/s-rakim/dock/releases/latest -UseBasicParsing | Out-Null } catch { "    GitHub says: $($_.Exception.Message)"; if ([int]$_.Exception.Response.StatusCode -in 403, 429) { $answer = 'That didn.t work' } }
+Check "updates can be looked for ($answer)" (Wait { (Js 'document.querySelector(".content-body").textContent') -match $answer } 15000)
 Shot 'settings-general'
 $ws.Dispose(); [U]::PostMessage([U]::FindWindow('DockSettings', [NullString]::Value), 0x10, 0, 0) | Out-Null
 Check 'closing the window ends it' (Wait { @(Get-CimInstance Win32_Process -Filter "Name = 'Dock.exe'" | ? CommandLine -match 'settings').Count -eq 0 } 6000)
